@@ -1,0 +1,100 @@
+import type { TerrainBlockData } from "../components/TerrainBlock3D";
+import { demElevationRange, minimumDemReliefMeters } from "./dem-processing";
+
+type Grid = Pick<TerrainBlockData, "elevations" | "validDemSamples" | "minElevation" | "maxElevation">;
+export const surfaceGrids = new WeakMap<TerrainBlockData, Grid>();
+
+// The relief texture samples native Terrain-RGB pixels independently of the interactive mesh.
+export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source: "mapbox" | "terrarium" | "taishan" | "zhuhai" | "kowloon", signal: AbortSignal, token?: string): Promise<Grid> {
+  const {west,east,north,south} = bounds;
+  if (north > 85.05 || south < -85.05 || east <= west || north <= south) throw Error("DEM 范围不可用");
+  const merc = (lat: number) => (1 - Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2;
+  // Use the finest source level whose selected footprint fits the texture budget.
+  let zoom = 15;
+  while (zoom > 0 && Math.max((east-west)/360,merc(south)-merc(north))*256*2**zoom > 1380) zoom--;
+  const tiles = 2**zoom, size = 256*tiles;
+  const x0 = (west+180)/360*size-.5, x1 = (east+180)/360*size-.5;
+  const y0 = merc(north)*size-.5, y1 = merc(south)*size-.5;
+  const left = Math.floor(x0/256), right = Math.floor((Math.floor(x1)+1)/256);
+  const top = Math.floor(y0/256), bottom = Math.floor((Math.floor(y1)+1)/256);
+  const stride = (right-left+1)*256;
+  const meters = new Float32Array(stride*(bottom-top+1)*256);
+  const jobs: {tx: number; ty: number}[] = [];
+  for (let ty=top; ty<=bottom; ty++) for (let tx=left; tx<=right; tx++) jobs.push({tx,ty});
+  const readTiles = async () => {
+    while (jobs.length) {
+      const {tx,ty} = jobs.pop()!;
+      const col = (tx%tiles+tiles)%tiles, row = Math.min(tiles-1,Math.max(0,ty));
+      const url = (source === "taishan" || source === "zhuhai" || source === "kowloon") ? new URL(`/atlas-${source}${source === "taishan" ? "/dem" : ""}/${zoom}-${col}-${row}.png`,location.origin) :
+        source === "terrarium" ? new URL(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${zoom}/${col}/${row}.png`) :
+        new URL(`https://api.mapbox.com/v4/mapbox.terrain-rgb/${zoom}/${col}/${row}.pngraw`);
+      if (source === "mapbox" && token) url.searchParams.set("access_token",token);
+      const response = await fetch(url,{signal});
+      if (!response.ok) throw Error("高程瓦片不可用");
+      const tile = await createImageBitmap(await response.blob(),{colorSpaceConversion:"none"});
+      if (tile.width !== 256 || tile.height !== 256) {
+        tile.close();
+        throw Error("DEM 瓦片尺寸不正确");
+      }
+      const canvas=document.createElement("canvas"); canvas.width=canvas.height=256;
+      const ctx=canvas.getContext("2d")!;
+      ctx.drawImage(tile,0,0); tile.close();
+      const px=ctx.getImageData(0,0,256,256).data;
+      for(let y=0;y<256;y++) {
+        const offset=((ty-top)*256+y)*stride+(tx-left)*256;
+        for(let x=0;x<256;x++) {
+          const i=(y*256+x)*4;
+          meters[offset+x]=px[i+3] !== 255 ? NaN : source === "mapbox"
+            ? -10000+.1*(px[i]*65536+px[i+1]*256+px[i+2])
+            : px[i]*256+px[i+1]+px[i+2]/256-32768;
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({length:4},readTiles));
+  const w=Math.max(2,Math.ceil(x1-x0)+1), h=Math.max(2,Math.ceil(y1-y0)+1);
+  let minElevation=Infinity,maxElevation=-Infinity;
+  const elevations=Array.from({length:h},(_,r)=>{
+    const y=merc(north-(north-south)*r/(h-1))*size-.5-top*256;
+    const row=Math.floor(y)*stride, fy=y-Math.floor(y);
+    return Array.from({length:w},(_,c)=>{
+      const x=x0+(x1-x0)*c/(w-1)-left*256;
+      const i=row+Math.floor(x),fx=x-Math.floor(x);
+      const v=(1-fy)*(meters[i]*(1-fx)+meters[i+1]*fx)+fy*(meters[i+stride]*(1-fx)+meters[i+stride+1]*fx);
+      minElevation=Math.min(minElevation,v); maxElevation=Math.max(maxElevation,v);
+      return v;
+    });
+  });
+  return {elevations,minElevation,maxElevation};
+}
+
+// Match the editable mesh to the same elevations used for its shaded surface.
+export function sampleMesh(grid: Grid, rows: number, cols: number) {
+  const z = grid.elevations, lastY = z.length-1, lastX = z[0].length-1;
+  return Array.from({length:rows},(_,row)=>{
+    const y = row*lastY/(rows-1), top = Math.floor(y), bottom=Math.min(lastY,top+1), fy=y-top;
+    return Array.from({length:cols},(_,col)=>{
+      const x=col*lastX/(cols-1),left=Math.floor(x),right=Math.min(lastX,left+1),fx=x-left;
+      return Math.round(10*((1-fy)*(z[top][left]*(1-fx)+z[top][right]*fx)+fy*(z[bottom][left]*(1-fx)+z[bottom][right]*fx)))/10;
+    });
+  });
+}
+
+export async function getSelectionDem(bounds: TerrainBlockData["bounds"], rows: number, cols: number, token?: string) {
+  const sources = [
+    ...(token ? [{ kind: "mapbox", label: "Mapbox Terrain-RGB", timeout: 10000 } as const] : []),
+    { kind: "terrarium", label: "Mapzen Terrain Tiles", timeout: 16000 } as const,
+  ];
+  for (const source of sources) {
+    try {
+      const grid = await loadSurfaceDem(bounds, source.kind, AbortSignal.timeout(source.timeout), token);
+      const elevations = sampleMesh(grid, rows, cols);
+      const stats = demElevationRange(elevations);
+      if (Number.isFinite(grid.minElevation) && Number.isFinite(grid.maxElevation) &&
+          stats && stats.relief >= minimumDemReliefMeters) {
+        return { grid, elevations, stats, source: source.label };
+      }
+    } catch { /* Retry with the next complete elevation source. */ }
+  }
+  return undefined;
+}

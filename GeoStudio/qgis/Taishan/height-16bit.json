@@ -1,0 +1,33 @@
+{
+  "name": "terrain-meters.tif",
+  "size": [
+    208,
+    221
+  ],
+  "transform": [
+    507872.32856174477,
+    27.602795395132457,
+    0.0,
+    4013182.6639488405,
+    0.0,
+    -27.602795395132457
+  ],
+  "crs": "32650",
+  "type": "Float32",
+  "minmax": [
+    141.286376953125,
+    1524.792236328125
+  ],
+  "nodata": -9999.0,
+  "scale": null,
+  "offset": null,
+  "unit": "",
+  "source": "ASTGTM2_N36E117_dem_20260318222902.tiff",
+  "minMeters": 141.286376953125,
+  "maxMeters": 1524.792236328125,
+  "missingPixels": 635,
+  "validGrayRange": [
+    1,
+    65535
+  ]
+}
