@@ -272,11 +272,60 @@
 }
 
 .terrainWorkspace {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(280px, 30%, 350px);
   grid-template-rows: minmax(0, 1fr);
   height: 100%;
   background: #edf3f4;
+}
+
+.terrainWorkspace :is(.terrainInspector, .terrainLegend)[data-floating="true"] {
+  position: absolute;
+  box-sizing: border-box;
+  z-index: 3;
+  max-width: calc(100% - 16px);
+  max-height: min(72%, calc(100% - 16px));
+  margin: 0;
+  border: 1px solid #ccd9d6;
+  border-radius: 7px;
+  box-shadow: 0 6px 22px rgba(23, 32, 42, 0.16);
+}
+
+.terrainWorkspace :is(.terrainInspector, .terrainLegend)[data-floating="true"][data-front="true"] {
+  z-index: 4;
+}
+
+.terrainLegend[data-floating="true"] {
+  overflow: auto;
+}
+
+.terrainInspector[data-floating="true"] .inspectorPanel {
+  overflow-y: auto;
+}
+
+@container (width >= 680px) {
+  .terrainWorkspace:has(> .terrainInspector[data-floating="true"]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .terrainInspector[data-floating="true"] {
+    grid-area: auto;
+  }
+
+  .terrainWorkspace[data-settings-side="left"] {
+    grid-template-columns: clamp(280px, 30%, 350px) minmax(0, 1fr);
+  }
+
+  .terrainWorkspace[data-settings-side="left"] .terrainPreview {
+    grid-column: 2;
+  }
+
+  .terrainWorkspace[data-settings-side="left"] > .terrainInspector {
+    grid-column: 1;
+    border-left: 0;
+    border-right: 1px solid #ccd9d6;
+  }
 }
 
 .terrainPreview {
@@ -300,10 +349,6 @@
   padding: 6px 10px;
   border-bottom: 1px solid #ccd9d6;
   background: #f7faf9;
-}
-
-.previewToolbar .surfaceTextureModes {
-  width: min(100%, 230px);
 }
 
 .previewToolbar {
@@ -339,6 +384,28 @@
 .sectionStatus {
   color: #3e544c;
   font-size: 12px;
+}
+
+.previewGestures {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  color: #3e544c;
+  font-size: 12px;
+}
+
+.previewGestures span {
+  white-space: nowrap;
+}
+
+.previewGestures kbd {
+  padding: 1px 4px;
+  border: 1px solid #b9c9c3;
+  border-radius: 4px;
+  background: #fff;
+  font: inherit;
+  font-weight: 650;
 }
 
 .terrainInspector {
@@ -588,10 +655,6 @@
   height: 100%;
 }
 
-.threeCanvas[aria-hidden="true"] {
-  visibility: hidden;
-}
-
 .surfaceAttribution {
   padding: 4px 10px;
   color: #41504f;
@@ -692,51 +755,37 @@
   grid-column: 1 / -1;
 }
 
-.demControl {
-  display: grid;
-  gap: 6px;
-  font-weight: 600;
+.outputSettings {
+  overflow-y: auto;
 }
 
-.demControl input {
-  width: 100%;
-  accent-color: #38bdf8;
-}
-
-.exportRenderGroup {
+.outputToggles {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 4px;
 }
 
-.exportRenderBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 36px;
-  padding: 4px 8px;
-  border: 1px solid rgba(15, 23, 42, 0.16);
-  border-radius: 6px;
-  background: #17202a;
-  color: #ffffff;
+.outputSettings select {
+  width: 100%;
+  min-height: 32px;
+  padding: 3px 6px;
   font: inherit;
-  font-size: 12px;
-  cursor: pointer;
+  color: inherit;
+  background: #fff;
+  border: 1px solid #b9c9c3;
+  border-radius: 5px;
 }
 
-.exportRenderBtn:hover {
-  background: #0f172a;
+.outputSettings button:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 
-.exportRenderBtn[aria-pressed="true"] {
-  background: #245644;
-}
-
-.exportRenderBtn:disabled {
-  cursor: wait;
-  opacity: 0.72;
+.outputResult {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 5px;
 }
 
 .renderControls {
@@ -872,6 +921,49 @@
   font-size: 14px;
 }
 
+.inspectorHandle {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 9px;
+  border-bottom: 1px solid #ccd9d6;
+}
+
+.panelHandle, .panelReset {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #274238;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.panelHandle {
+  flex: 1;
+  text-align: start;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.panelHandle:active {
+  cursor: grabbing;
+}
+
+.panelReset {
+  cursor: pointer;
+}
+
+.panelHandle:hover, .panelReset:hover {
+  background: #e1efea;
+}
+
 .legendPagination {
   margin-inline-start: auto;
   font-size: 12px;
@@ -962,8 +1054,6 @@
   to { transform: rotate(360deg); }
 }
 
-.flatAtlas { position:absolute; inset:0; background:#edf0eb; display:grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items:center; padding:12px; }
-.flatAtlas canvas { max-width:100%; max-height:100%; width:auto; height:auto; object-fit:contain; }
 .hydroControls { min-width:0; margin:0; padding:6px; border:1px solid #bbc9c5; border-radius:4px; display:grid; gap:5px; }
 .hydroControls div { display:flex; flex-wrap:wrap; gap:7px; }
 .hydroControls div label { display:flex; align-items:center; font-size:11px; }
@@ -976,6 +1066,11 @@
 .buildingStatus { display: block; margin-top: 3px; font-weight: 500; color: #3e544c; }
 
 @container (width < 680px) {
+  .previewGestures {
+    order: 1;
+    flex-basis: 100%;
+  }
+
   .surfaceInspectorNotice:not(:empty) {
     display: block;
     color: #3e544c;
@@ -1002,14 +1097,23 @@
     border-left: 0;
   }
 
+  .terrainWorkspace .terrainInspector[data-floating="true"] {
+    position: static;
+    width: auto !important;
+    max-width: none;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .inspectorHandle {
+    display: none;
+  }
+
   .terrainInspector > .compactToggle {
     align-self: start;
     margin: 7px 10px 0;
   }
 }
 
-@container (width < 400px) {
-  .previewToolbar .surfaceTextureModes {
-    width: min(100%, 180px);
-  }
-}

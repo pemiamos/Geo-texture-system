@@ -2,8 +2,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { GripHorizontal, RotateCcw } from "lucide-react";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { Download } from "lucide-react";
 import type { Geometry } from "geojson";
 import { contours } from "d3";
 import sectionMaterial from "../config/section-material.json";
@@ -20,6 +20,7 @@ import { buildingsAtDensity, type BuildingDensity, type UrbanData } from "../lib
 import { buildUrbanMeshes, initialUrban, packBuildingMesh, type UrbanStyle } from "../lib/urban-render";
 import { composeAtlas, initialAtlas, applySatelliteColor, cartographicSatellite, originalSatellite, woodlandSettings, isAtlas, atlasCanvas, type AtlasSettings, type AtlasMode } from "../lib/atlas-surface";
 import MountainRampPicker from "./MountainRampPicker";
+import { usePanelPosition } from "./usePanelPosition";
 import DemProcessingPanel from "./DemProcessingPanel";
 import styles from "./MapSelector.module.css";
 
@@ -103,6 +104,12 @@ interface SurfaceTextureSettings {
 
 
 type ExportQuality = "normal" | "publication";
+const imageFormats = {
+  png: { label: "PNG", mime: "image/png" },
+  jpg: { label: "JPG", mime: "image/jpeg" },
+  webp: { label: "WebP", mime: "image/webp" },
+} as const;
+type ImageFormat = keyof typeof imageFormats;
 const terrainEffects = [
   { mode: "ramp", label: "DEM 色带", requiresImage: false },
   { mode: "grid", label: "网格", requiresImage: true },
@@ -372,10 +379,34 @@ function loadThreeTexture(url: string) {
   });
 }
 
-function canvasToPngBlob(canvas: HTMLCanvasElement) {
-  return new Promise<Blob | null>((resolve) => {
-    canvas.toBlob((blob) => resolve(blob), "image/png");
+function encodeExportImage(canvas: HTMLCanvasElement, format: ImageFormat) {
+  if (format === "jpg") {
+    const context = canvas.getContext("2d")!;
+    context.save();
+    context.globalCompositeOperation = "destination-over";
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.restore();
+  }
+  const { mime, label } = imageFormats[format];
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (blob?.type === mime) resolve(blob);
+      else reject(new Error(`当前浏览器无法导出 ${label}，请试用 PNG。`));
+    }, mime, .95);
   });
+}
+
+async function formatBlenderImage(png: Blob, format: ImageFormat) {
+  if (format === "png") return png;
+  const bitmap = await createImageBitmap(png);
+  try {
+    const canvas = atlasCanvas(bitmap.width, bitmap.height);
+    canvas.getContext("2d")!.drawImage(bitmap, 0, 0);
+    return await encodeExportImage(canvas, format);
+  } finally {
+    bitmap.close();
+  }
 }
 
 function composeExportCanvas(sourceCanvas: HTMLCanvasElement, data: TerrainBlockData, activeSurfaceTexture?: SurfaceTextureOption) {
@@ -1480,12 +1511,18 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const [facetSize, setFacetSize] = useState(defaultFacetSize);
 
   const [exportQuality, setExportQuality] = useState<ExportQuality | null>(null);
+  const [imageFormat, setImageFormat] = useState<ImageFormat>("png");
   const [blenderBusy, setBlenderBusy] = useState(false);
   const [blenderError, setBlenderError] = useState("");
   const [demGrayMode, setDemGrayMode] = useState(false);
-  const [view, setView] = useState<"render" | "map">("render");
   const [inspector, setInspector] = useState<"surface" | "render" | "export">("surface");
   const [compactSettings, setCompactSettings] = useState(false);
+  const workspace = useRef<HTMLDivElement>(null);
+  const settingsPanel = useRef<HTMLElement>(null);
+  const legendPanel = useRef<HTMLElement>(null);
+  const settingsPosition = usePanelPosition(workspace, settingsPanel, { minWidth: 680, snapToSides: true });
+  const legendPosition = usePanelPosition(workspace, legendPanel);
+  const [frontPanel, setFrontPanel] = useState<"settings" | "legend">("settings");
   const [surfacePanel, setSurfacePanel] = useState<"base" | "water" | "urban" | "roads">("base");
   const inBasemap = surfacePanel === "base";
   const showBasemapAdjustments = inBasemap && surfaceRenderMode !== "raw";
@@ -1494,8 +1531,6 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const layerPageCount = Math.ceil(data.layers.length / layersPerPage);
   const currentLayerPage = Math.min(layerPage, Math.max(0, layerPageCount - 1));
   const firstLayer = currentLayerPage * layersPerPage;
-  const flatPreview = useRef<HTMLCanvasElement>(null);
-  const flatView = view==="map" && isAtlas(surfaceRenderMode) && !demGrayMode;
   const showUrban = !demGrayMode && (!isAtlas(surfaceRenderMode) || surfaceRenderMode === "raw" || !atlas.soloShade);
   const waitingForBuildings = showUrban && urban.buildings && buildingLoading;
   const buildingStatus = buildingLoading ? "正在读取选区建筑…" :
@@ -1531,7 +1566,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const rockTexturesEnabledRef = useRef(true);
   const rockPreviewsRef = useRef<RockPreview[]>([]);
   const [blenderResult, setBlenderResult] = useState<{
-    block: TerrainBlockData; url: string; rockTexturesEnabled: boolean; demGrayMode: boolean; meshLabel: string; urban: UrbanStyle; urbanData?: UrbanData;
+    block: TerrainBlockData; url: string; format: ImageFormat; rockTexturesEnabled: boolean; demGrayMode: boolean; meshLabel: string; urban: UrbanStyle; urbanData?: UrbanData;
   } | null>(null);
   useEffect(() => () => {
     if (blenderResult) URL.revokeObjectURL(blenderResult.url);
@@ -1627,25 +1662,14 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
 
   const selectSurfaceMode = (mode: SurfaceRenderMode) => {
     setDemGrayMode(false);
-    if (!isAtlas(mode)) setView("render");
     setSurfaceRenderMode(mode);
     setAtlas(current => current.soloShade ? { ...current, soloShade: false } : current);
   };
 
-  useEffect(() => { needsDraw.current = true; }, [flatView]);
-
-  useEffect(()=>{
-    const target=flatPreview.current;
-    if(!flatView || !target || !isAtlas(surfaceRenderMode)) return;
-    const plate=atlasPlates(data,{ ...atlas, urban },surfaceRenderMode,sourceTexture,1200,false,visibleUrban).composite;
-    target.width=plate.width; target.height=plate.height;
-    target.getContext("2d")!.drawImage(plate,0,0);
-  },[flatView,data,atlas,urban,visibleUrban,surfaceRenderMode,sourceTexture]);
-
   async function renderInBlender() {
     const camera = cameraRef.current;
     const controls = controlsRef.current;
-    if (blenderBusy || waitingForBuildings || !camera || !controls) return;
+    if (blenderBusy || exportQuality || waitingForBuildings || !camera || !controls) return;
     setBlenderBusy(true);
     setBlenderError("");
     try {
@@ -1733,7 +1757,9 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
         }),
       });
       if (!response.ok) throw new Error((await response.json()).error || "渲染失败");
-      setBlenderResult({ block: data, rockTexturesEnabled, demGrayMode, meshLabel, urban, urbanData, url: URL.createObjectURL(await response.blob()) });
+      const renderedImage = await formatBlenderImage(await response.blob(), imageFormat);
+      setBlenderResult({ block: data, rockTexturesEnabled, demGrayMode, meshLabel, urban, urbanData,
+        format: imageFormat, url: URL.createObjectURL(renderedImage) });
     } catch (error) {
       setBlenderError(error instanceof Error ? error.message : "渲染失败");
     } finally {
@@ -1772,7 +1798,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     const camera = cameraRef.current;
     const controls = controlsRef.current;
     const surfaceMaterial = surfaceMaterialRef.current;
-    if (!mount || !renderer || !scene || !camera || exportQuality) return;
+    if (!mount || !renderer || !scene || !camera || exportQuality || blenderBusy) return;
 
     const screenWidth = Math.max(mount.clientWidth, 1);
     const screenHeight = Math.max(mount.clientHeight, 1);
@@ -1806,6 +1832,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     };
 
     setExportQuality(quality);
+    setBlenderError("");
 
     try {
       if (surfaceMaterial && renderSurfaceTextureOption && usesImagery && imageReady) {
@@ -1843,17 +1870,16 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       renderer.render(scene, camera);
 
       const outputCanvas = composeExportCanvas(renderer.domElement, data, usesImagery && imageReady ? renderSurfaceTextureOption : undefined);
-      const blob = await canvasToPngBlob(outputCanvas);
-      if (!blob) return;
+      const blob = await encodeExportImage(outputCanvas, imageFormat);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
       link.href = url;
-      link.download = `geotexture-3d-block-${quality}-${exportWidth}px-${timestamp}.png`;
+      link.download = `geotexture-3d-block-${quality}-${exportWidth}px-${timestamp}.${imageFormat}`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch {
-      // Keep export failures non-disruptive; the interactive viewport is restored below.
+    } catch (error) {
+      setBlenderError(error instanceof Error ? error.message : "图片导出失败。");
     } finally {
       restoreViewport();
       if (exportEnhancedTexture && exportEnhancedTexture !== exportSourceTexture) exportEnhancedTexture.dispose();
@@ -2142,31 +2168,38 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
 
   return (
     <div className={styles.terrainViewer}>
-      <div className={styles.terrainWorkspace} data-settings-open={compactSettings}>
+      <div ref={workspace} className={styles.terrainWorkspace} data-settings-open={compactSettings}
+        data-settings-side={settingsPosition.dockSide ?? "right"}>
         <div className={styles.terrainPreview}>
           <div className={styles.previewToolbar}>
-            <div className={styles.surfaceTextureModes} role="group" aria-label="地图表现">
-              <button type="button" aria-pressed={!flatView} className={!flatView ? styles.activeSurfaceTextureMode : ""} onClick={() => setView("render")}>三维渲染</button>
-              <button type="button" aria-pressed={flatView} className={flatView ? styles.activeSurfaceTextureMode : ""} onClick={() => {
-                setDemGrayMode(false);
-                if (!isAtlas(surfaceRenderMode)) setSurfaceRenderMode("ramp");
-                setView("map");
-                setInspector("surface");
-                setSurfacePanel("base");
-              }}>二维地图</button>
-            </div>
-            {!flatView && <span className={styles.sectionStatus}>{{
+            <span className={styles.sectionStatus}>{{
               inferred: "推测剖面",
               schematic: "示意剖面",
               column: "区域层序 · 界面示意",
               single: "单层示意",
-            }[contactMode]}</span>}
+            }[contactMode]}</span>
+            <div className={styles.previewGestures} aria-label="三维预览操作">
+              <span>左键拖动旋转</span>
+              <span><kbd>Shift</kbd> + 左键拖动平移</span>
+              <span>滚轮缩放</span>
+            </div>
             <button className={styles.compactToggle} type="button" onClick={() => setCompactSettings(true)}>地块设置</button>
           </div>
           <div className={styles.surfaceNotice} role="status" data-warning={surfaceWarning}>{surfaceStatus}</div>
-          <section className={styles.terrainLegend} aria-label="岩层与贴图" hidden={flatView}>
+          <section ref={legendPanel} className={styles.terrainLegend} aria-label="岩层与贴图"
+            data-floating={Boolean(legendPosition.position)} data-front={frontPanel === "legend"}
+            style={legendPosition.position} onPointerDownCapture={() => setFrontPanel("legend")}>
             <div className={styles.legendHeader}>
-          <h4>岩层与贴图</h4>
+              <h4>
+                <button className={styles.panelHandle} type="button" aria-label="移动岩层与贴图"
+                  title="拖动或用方向键移动岩层与贴图" {...legendPosition.handle}>
+                  <GripHorizontal size={15} aria-hidden="true" /> 岩层与贴图
+                </button>
+              </h4>
+              {legendPosition.position && <button className={styles.panelReset} type="button"
+                title="恢复岩层与贴图位置" aria-label="恢复岩层与贴图位置" onClick={legendPosition.reset}>
+                <RotateCcw size={14} aria-hidden="true" />
+              </button>}
           {layerPageCount > 1 && <div className={styles.legendPagination} role="group" aria-label="岩层列表翻页">
             <button type="button" disabled={currentLayerPage === 0} onClick={() => setLayerPage(currentLayerPage - 1)}>上一组</button>
             <span aria-live="polite">{firstLayer + 1}–{Math.min(firstLayer + layersPerPage, data.layers.length)} / {data.layers.length} 层</span>
@@ -2249,19 +2282,30 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
           </details>
           </section>
           <div className={styles.terrainStage}>
-            <div ref={mountRef} className={styles.threeCanvas} aria-hidden={flatView} />
-            {flatView && <div className={styles.flatAtlas}><canvas ref={flatPreview} aria-label="二维正射底图预览" /></div>}
+            <div ref={mountRef} className={styles.threeCanvas} />
           </div>
           {usesImagery && imageReady && renderSurfaceTextureOption?.attribution && (
             <div className={styles.surfaceAttribution}>{renderSurfaceTextureOption.attribution}</div>
           )}
         </div>
-        <aside className={styles.terrainInspector} aria-label="地块设置">
+        <aside ref={settingsPanel} className={styles.terrainInspector} aria-label="地块设置"
+          data-floating={Boolean(settingsPosition.position)} data-front={frontPanel === "settings"}
+          style={settingsPosition.position} onPointerDownCapture={() => setFrontPanel("settings")}>
+          <div className={styles.inspectorHandle}>
+            <button className={styles.panelHandle} type="button" aria-label="移动地块设置"
+              title="拖动地块设置，靠近左侧或右侧松手可吸附" {...settingsPosition.handle}>
+              <GripHorizontal size={16} aria-hidden="true" /> 地块设置
+            </button>
+            {(settingsPosition.position || settingsPosition.dockSide === "left") && <button className={styles.panelReset} type="button"
+              title="恢复地块设置位置" aria-label="恢复地块设置位置" onClick={settingsPosition.reset}>
+              <RotateCcw size={14} aria-hidden="true" />
+            </button>}
+          </div>
           <button className={styles.compactToggle} type="button" onClick={() => setCompactSettings(false)}>返回地块预览</button>
           <div className={styles.inspectorNav} role="group" aria-label="地块设置类别">
             <button type="button" aria-pressed={inspector === "surface"} onClick={() => setInspector("surface")}>地表制图</button>
-            <button type="button" aria-pressed={inspector === "render"} disabled={flatView} onClick={() => setInspector("render")}>渲染</button>
-            <button type="button" aria-pressed={inspector === "export"} disabled={flatView} onClick={() => setInspector("export")}>出图</button>
+            <button type="button" aria-pressed={inspector === "render"} onClick={() => setInspector("render")}>渲染</button>
+            <button type="button" aria-pressed={inspector === "export"} onClick={() => setInspector("export")}>出图</button>
           </div>
           <section className={`${styles.inspectorPanel} ${styles.surfaceTextureControl}${inBasemap ? ` ${styles.basemapSettings}` : ""}`}
             aria-label="地表制图" hidden={inspector !== "surface"}>
@@ -2565,45 +2609,50 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
             </div>
           )}
           </section>
-          <section className={styles.inspectorPanel} aria-label="出图" hidden={flatView || inspector !== "export"}>
-      <div className={styles.demControl}>
-          <button className={styles.exportRenderBtn} type="button" aria-label="岩层贴图" aria-pressed={rockTexturesEnabled}
-            onClick={() => {
-              const enabled = !rockTexturesEnabled;
-              rockTexturesEnabledRef.current = enabled;
-              setRockTexturesEnabled(enabled);
-              rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
-              needsDraw.current = true;
-            }}>
-            岩层贴图 · {rockTexturesEnabled ? "开" : "关"}
-          </button>
-        <div className={styles.exportRenderGroup}>
-          <button className={styles.exportRenderBtn} type="button" onClick={() => exportImage("publication")} disabled={exportQuality !== null}>
-            <Download size={15} />
-            <span>{exportQuality === "publication" ? "准备中..." : "出版级"}</span>
-          </button>
-          <button className={styles.exportRenderBtn} type="button" onClick={() => exportImage("normal")} disabled={exportQuality !== null}>
-            <Download size={15} />
-            <span>{exportQuality === "normal" ? "导出中..." : "普通级"}</span>
-          </button>
-        </div>
-        <button className={styles.exportRenderBtn} type="button" aria-pressed={demGrayMode}
-          disabled={exportQuality !== null} onClick={() => setDemGrayMode(!demGrayMode)}>
-          {demGrayMode ? "灰模 · 开" : "灰模 · 关"}
-        </button>
-        {staticSite ? <span>Blender 出图请使用本机 GeoStudio</span> : <button className={styles.exportRenderBtn} type="button" disabled={blenderBusy || waitingForBuildings} onClick={renderInBlender}>
-          {blenderBusy ? "Blender 渲染中…" : waitingForBuildings ? "正在读取建筑…" : "Blender 出图"}
-        </button>}
-        {blenderResult?.block === data && blenderResult.demGrayMode === demGrayMode && blenderResult.urban === urban && blenderResult.urbanData === urbanData && <div>
-          <span>渲染网格 {blenderResult.meshLabel} · </span>
-          {blenderResult.rockTexturesEnabled ? "已渲染：岩层贴图开 · " : "已渲染：纯色切面 · "}
-          <a href={blenderResult.url} target="_blank" rel="noreferrer">查看成图</a>
-          {" · "}<a href={blenderResult.url} download="GeoStudio-terrain.png">保存 PNG</a>
-        </div>}
-        {blenderError && <span role="alert">{blenderError}</span>}
-      </div>
+          <section className={`${styles.inspectorPanel} ${styles.surfaceTextureControl} ${styles.outputSettings}`} aria-label="出图" hidden={inspector !== "export"}>
+            <div className={`${styles.surfaceRenderModes} ${styles.outputToggles}`} role="group" aria-label="出图显示设置">
+              <button type="button" className={demGrayMode ? styles.activeSurfaceRenderMode : ""} aria-pressed={demGrayMode} disabled={Boolean(exportQuality) || blenderBusy}
+                onClick={() => setDemGrayMode(current => !current)}>灰模 · {demGrayMode ? "开" : "关"}</button>
+              <button type="button" className={rockTexturesEnabled ? styles.activeSurfaceRenderMode : ""} aria-label="岩层贴图" aria-pressed={rockTexturesEnabled}
+                disabled={Boolean(exportQuality) || blenderBusy}
+                onClick={() => {
+                  const enabled = !rockTexturesEnabled;
+                  rockTexturesEnabledRef.current = enabled;
+                  setRockTexturesEnabled(enabled);
+                  rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
+                  needsDraw.current = true;
+                }}>岩层贴图 · {rockTexturesEnabled ? "开" : "关"}</button>
+            </div>
+            <label>图片格式
+              <select value={imageFormat} disabled={Boolean(exportQuality) || blenderBusy}
+                onChange={event => setImageFormat(event.target.value as ImageFormat)}>
+                {Object.entries(imageFormats).map(([id, format]) => <option key={id} value={id}>{format.label}</option>)}
+              </select>
+            </label>
+            {imageFormat === "jpg" && <small>JPG 会把透明区域填成白色。</small>}
+            <div className={styles.surfaceRenderModes} role="group" aria-label="出图方式">
+              <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("normal")}>
+                {exportQuality === "normal" ? "导出中…" : "普通级"}
+              </button>
+              <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("publication")}>
+                {exportQuality === "publication" ? "导出中…" : "出版级"}
+              </button>
+              <button type="button" disabled={staticSite || blenderBusy || Boolean(exportQuality) || waitingForBuildings}
+                onClick={renderInBlender}>{blenderBusy ? "渲染中…" : "Blender 出图"}</button>
+            </div>
+            {staticSite && <small>Blender 出图请使用本机 GeoStudio。</small>}
+            {!staticSite && waitingForBuildings && <small>正在读取建筑，读完后即可使用 Blender 出图。</small>}
+            {blenderResult?.block === data && blenderResult.demGrayMode === demGrayMode && blenderResult.urban === urban && blenderResult.urbanData === urbanData && <div>
+              <span>渲染网格 {blenderResult.meshLabel} · </span>
+              <span>{blenderResult.rockTexturesEnabled ? "岩层贴图开" : "纯色切面"}</span>
+              <div className={styles.outputResult}>
+                <a href={blenderResult.url} target="_blank" rel="noreferrer">查看成图</a>
+                <a href={blenderResult.url} download={`GeoStudio-terrain.${blenderResult.format}`}>保存 {imageFormats[blenderResult.format].label}</a>
+              </div>
+            </div>}
+            {blenderError && <span role="alert">{blenderError}</span>}
           </section>
-          <section className={`${styles.inspectorPanel} ${styles.renderSettings}`} aria-label="渲染" hidden={flatView || inspector !== "render"}>
+          <section className={`${styles.inspectorPanel} ${styles.renderSettings}`} aria-label="渲染" hidden={inspector !== "render"}>
       <div className={styles.renderControls}>
         <div>
           <h3 className={styles.basemapHeading}>相机</h3>
