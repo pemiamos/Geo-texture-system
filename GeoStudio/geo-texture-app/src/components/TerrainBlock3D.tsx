@@ -11,7 +11,9 @@ import { bedrockDepthSourceUrl, createSectionVolume, isBedrockDepthGrid, sampleS
 import { getSectionThickness, type ThicknessRange } from "../lib/section-thickness";
 import { rockMapTypes, rockMapUrl, rockMaterialForLayer, rockMaterials, rockMaterialSource, rockTextureOffset, type RockMaterialId } from "../lib/rock-materials";
 import { taishanRegionalSource } from "../lib/geology-sources";
-import { blenderDemMaxSide, demElevationRange, demExtentMeters } from "../lib/dem-processing";
+import { adjustedDemSample, blenderDemMaxSide, demBrushTrend, demElevationRange, demExtentMeters, minimumDemReliefMeters,
+  paintDemBrushSegment, processDemStroke, type DemAdjustment, type DemBrushExtent, type DemBrushSegment,
+  type DemBrushPoint } from "../lib/dem-processing";
 import { sampleMesh, surfaceGrids } from "../lib/surface-dem";
 import { buildEsriImagery, normalizedMercatorYForTexture, type ImageryTileProgress } from "../lib/esri-imagery";
 import { hydroPalettes, waterColors, meanSeaSurface, type WaterStyle } from "../lib/atlas-water";
@@ -21,7 +23,7 @@ import { buildUrbanMeshes, initialUrban, packBuildingMesh, type UrbanStyle } fro
 import { composeAtlas, initialAtlas, applySatelliteColor, cartographicSatellite, originalSatellite, woodlandSettings, isAtlas, atlasCanvas, type AtlasSettings, type AtlasMode } from "../lib/atlas-surface";
 import MountainRampPicker from "./MountainRampPicker";
 import { usePanelPosition } from "./usePanelPosition";
-import DemProcessingPanel from "./DemProcessingPanel";
+import DemProcessingPanel, { type DemBrushSettings } from "./DemProcessingPanel";
 import styles from "./MapSelector.module.css";
 
 export interface TerrainLayer {
@@ -79,11 +81,28 @@ export interface TerrainBlockData {
 
 interface TerrainBlock3DProps {
   data: TerrainBlockData;
+  onReturnToMap?: () => void;
 }
 
 interface TerrainDimensions extends SectionDimensions {
   reliefHeight: number;
 }
+
+interface DemBrushStroke {
+  pointer: number;
+  terrain: THREE.Mesh<THREE.BufferGeometry>;
+  surface: THREE.Mesh<THREE.BufferGeometry>;
+  extent: DemBrushExtent;
+  mode: DemAdjustment;
+  strength: number;
+  weights: Float32Array;
+  segments: DemBrushSegment[];
+  trend?: number[][];
+  previewTrend?: number[][];
+  lastPoint?: DemBrushPoint;
+}
+
+type BrushPointer = Pick<PointerEvent, "clientX" | "clientY">;
 
 interface SurfaceTextureSettings {
   atlas: AtlasSettings;
@@ -216,10 +235,10 @@ function getTerrainDimensions(data: TerrainBlockData, verticalExaggeration: numb
   const { width: widthMeters, depth: depthMeters } = demExtentMeters(data.bounds);
   const scale = maxPlanSize / Math.max(widthMeters, depthMeters);
   const elevationRange = Math.max(reference.maxElevation - reference.minElevation, 0);
-  const proportionalRelief = elevationRange * scale * verticalExaggeration;
-  const reliefLimit = Math.min(maxTerrainReliefHeight, Math.max(1.4, verticalExaggeration * 2.4));
+  const baseRelief = clamp(elevationRange * scale * defaultTerrainVerticalExaggeration,
+    minVisibleTerrainReliefHeight, Math.min(maxTerrainReliefHeight, defaultTerrainVerticalExaggeration * 2.4));
   const elevationScale = elevationRange > 0
-    ? clamp(proportionalRelief, minVisibleTerrainReliefHeight, reliefLimit) / elevationRange
+    ? (baseRelief / elevationRange) * (verticalExaggeration / defaultTerrainVerticalExaggeration)
     : 0;
   const sectionTopY = Math.min(0, (data.minElevation - reference.minElevation) * elevationScale);
 
@@ -235,6 +254,49 @@ function getTerrainDimensions(data: TerrainBlockData, verticalExaggeration: numb
 
 function normalizedElevation(dimensions: TerrainDimensions, elevation: number) {
   return (elevation - dimensions.baseElevation) * dimensions.elevationScale;
+}
+
+function terrainPointAtPointer(pointer: BrushPointer, rect: DOMRect, camera: THREE.PerspectiveCamera, mesh: THREE.Mesh): DemBrushPoint | undefined {
+  const { clientX, clientY } = pointer;
+  if (!rect.width || !rect.height || clientX < rect.left || clientX > rect.right ||
+    clientY < rect.top || clientY > rect.bottom) return;
+  const ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2((clientX - rect.left) / rect.width * 2 - 1,
+    1 - (clientY - rect.top) / rect.height * 2), camera);
+  const uv = ray.intersectObject(mesh, false)[0]?.uv;
+  if (uv) return { u: clamp(uv.x, 0, 1), v: 1 - clamp(uv.y, 0, 1) };
+}
+
+function brushOutlinePath(
+  point: DemBrushPoint, extent: DemBrushExtent, rect: DOMRect, camera: THREE.PerspectiveCamera,
+  mesh: THREE.Mesh<THREE.BufferGeometry>, rows: number, cols: number,
+) {
+  const { width, depth, radius } = extent;
+  const positions = mesh.geometry.attributes.position;
+  const projected = new THREE.Vector3();
+  const outline: string[] = [];
+  const steps = 64;
+  for (let i = 0; i < steps; i++) {
+    const angle = i / steps * 2 * Math.PI;
+    const u = clamp(point.u + Math.cos(angle) * radius / width, 0, 1);
+    const v = clamp(point.v + Math.sin(angle) * radius / depth, 0, 1);
+    const gx = u * (cols - 1);
+    const gy = v * (rows - 1);
+    const col = Math.min(Math.floor(gx), cols - 2);
+    const row = Math.min(Math.floor(gy), rows - 2);
+    const x = gx - col;
+    const z = gy - row;
+    const a = row * cols + col;
+    const northEast = positions.getY(a + 1);
+    const southWest = positions.getY(a + cols);
+    // Match the diagonal used by the rendered terrain triangles.
+    const y = x + z <= 1
+      ? positions.getY(a) * (1 - x - z) + northEast * x + southWest * z
+      : positions.getY(a + cols + 1) * (x + z - 1) + northEast * (1 - z) + southWest * (1 - x);
+    projected.set((u - .5) * width, y, (v - .5) * depth).project(camera);
+    outline.push(`${((projected.x + 1) * rect.width / 2).toFixed(1)},${((1 - projected.y) * rect.height / 2).toFixed(1)}`);
+  }
+  return `M${outline.join(" L")} Z`;
 }
 
 function elevationRatio(data: TerrainBlockData, elevation: number) {
@@ -1424,7 +1486,7 @@ function formatLayerThickness(range: ThicknessRange | undefined, value: number |
   return ` · ${value} m`;
 }
 
-export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DProps) {
+export default function TerrainBlock3D({ data: originalData, onReturnToMap }: TerrainBlock3DProps) {
   const [edits, setEdits] = useState<{ source: TerrainBlockData; history: TerrainBlockData[] }>();
   const history = edits?.source === originalData ? edits.history : undefined;
   const data = history?.at(-1) ?? originalData;
@@ -1439,6 +1501,13 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const surfaceGeologyUrl = `https://macrostrat.org/api/v2/geologic_units/map?${geologyQuery}`;
   const mountRef = useRef<HTMLDivElement>(null);
   const needsDraw = useRef(true);
+  const brushNormalsDirty = useRef(false);
+  const terrainMeshRef = useRef<THREE.Mesh<THREE.BufferGeometry> | null>(null);
+  const brushStrokeRef = useRef<DemBrushStroke | null>(null);
+  const brushOutlineRef = useRef<SVGPathElement>(null);
+  const brushPointerRef = useRef<BrushPointer | null>(null);
+  const brushExtentRef = useRef<DemBrushExtent | null>(null);
+  const brushOutlineDirty = useRef(false);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -1492,6 +1561,11 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     data.demAttribution?.includes("预览瓦片") ? "原始瓦片不可用，已回退至地图当前网格" : "";
   const displayGrid = surfaceGrids.get(data) ?? data;
   const originalGrid = surfaceGrids.get(originalData) ?? originalData;
+  const originalRelief = originalGrid.maxElevation - originalGrid.minElevation;
+  const hasBrushData = originalRelief >= minimumDemReliefMeters &&
+    (!displayGrid.validDemSamples || displayGrid.validDemSamples.some(row => row.some(Boolean)));
+  const [brush, setBrush] = useState<DemBrushSettings>({ mode: null, strength: 35, size: 12 });
+  const [brushMessage, setBrushMessage] = useState("");
   const spacing = demExtentMeters(data.bounds);
   const demLongEdge = Math.max(displayGrid.elevations.length,displayGrid.elevations[0].length);
   const gridLabel = `${displayGrid.elevations[0].length} × ${displayGrid.elevations.length} · 约 ${Math.round(spacing.width/(displayGrid.elevations[0].length-1))} × ${Math.round(spacing.depth/(displayGrid.elevations.length-1))} 米/格`;
@@ -1516,6 +1590,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const [blenderError, setBlenderError] = useState("");
   const [demGrayMode, setDemGrayMode] = useState(false);
   const [inspector, setInspector] = useState<"surface" | "render" | "export">("surface");
+  const activeBrush = inspector === "render" && hasBrushData ? brush.mode : null;
   const [compactSettings, setCompactSettings] = useState(false);
   const workspace = useRef<HTMLDivElement>(null);
   const settingsPanel = useRef<HTMLElement>(null);
@@ -1542,6 +1617,19 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const showOcean = atlas.water.sea && surfaceRenderMode === "ramp" && !demGrayMode && !atlas.soloShade;
   const model = useMemo(()=>showOcean ? meanSeaSurface(data) : data,[data,showOcean]);
   const modelReference = useMemo(()=>showOcean ? meanSeaSurface(originalData) : originalData,[originalData,showOcean]);
+  const brushExtent = useMemo(() => {
+    const { width, depth } = getTerrainDimensions(model, verticalExaggeration, modelReference);
+    const rows = model.elevations.length;
+    const cols = model.elevations[0]?.length ?? 0;
+    const radius = Math.max(Math.max(width, depth) * brush.size / 200,
+      .75 * Math.max(width / Math.max(1, cols - 1), depth / Math.max(1, rows - 1)));
+    return { width, depth, radius };
+  }, [brush.size, model, modelReference, verticalExaggeration]);
+  useEffect(() => {
+    brushExtentRef.current = activeBrush ? brushExtent : null;
+    if (!activeBrush) brushPointerRef.current = null;
+    brushOutlineDirty.current = true;
+  }, [activeBrush, brushExtent]);
   const contactMode = sectionContactMode(sectionThickness, data.geologyEvidence);
   const sampledGround = useMemo(() => sampleSectionGround(data.elevations), [data]);
   const sectionGround = contactMode === "single" ? undefined : sampledGround;
@@ -1888,6 +1976,114 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     }
   };
 
+  const hitTerrain = (event: React.PointerEvent<HTMLDivElement>, mesh: THREE.Mesh): DemBrushPoint | undefined => {
+    const camera = cameraRef.current;
+    return camera ? terrainPointAtPointer(event, event.currentTarget.getBoundingClientRect(), camera, mesh) : undefined;
+  };
+
+  const trackBrushPointer = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!activeBrush) return;
+    brushPointerRef.current = event.shiftKey && !brushStrokeRef.current ? null :
+      { clientX: event.clientX, clientY: event.clientY };
+    brushOutlineDirty.current = true;
+  };
+
+  const hideBrushOutline = () => {
+    brushPointerRef.current = null;
+    brushOutlineDirty.current = true;
+  };
+
+  const paintBrush = (stroke: DemBrushStroke, point: DemBrushPoint | undefined) => {
+    const start = stroke.lastPoint ?? point;
+    stroke.lastPoint = point;
+    if (!start || !point) return;
+    const segment: DemBrushSegment = [start, point];
+    stroke.segments.push(segment);
+    const grid = data.elevations;
+    const cols = grid[0].length;
+    const positions = stroke.terrain.geometry.attributes.position;
+    const elevationScale = getTerrainDimensions(model, verticalExaggeration, modelReference).elevationScale;
+    const originalPositions = stroke.surface.geometry.attributes.position;
+    paintDemBrushSegment(stroke.weights, grid.length, cols, stroke.extent, segment, (row, col, weight) => {
+      if (model.elevations[row][col] !== grid[row][col]) return;
+      const index = row * cols + col;
+      const height = adjustedDemSample(grid, row, col, stroke.mode, stroke.strength, weight,
+        stroke.previewTrend?.[row][col], data.validDemSamples);
+      positions.setY(index, originalPositions.getY(index) + (height - grid[row][col]) * elevationScale);
+    });
+    positions.needsUpdate = true;
+    brushNormalsDirty.current = true;
+    needsDraw.current = true;
+  };
+
+  const beginBrush = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!activeBrush || event.button !== 0 || event.shiftKey || !event.isPrimary) return;
+    trackBrushPointer(event);
+    event.stopPropagation();
+    if (brushStrokeRef.current || exportQuality || blenderBusy) return;
+    const terrain = terrainMeshRef.current;
+    if (!terrain) return;
+    const point = hitTerrain(event, terrain);
+    if (!point) return;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const rows = model.elevations.length;
+    const cols = model.elevations[0].length;
+    const trend = activeBrush === "smooth" ? undefined :
+      demBrushTrend(displayGrid.elevations, brushExtent, displayGrid.validDemSamples);
+    const previewTrend = trend && displayGrid !== data ? sampleMesh({ elevations: trend }, rows, cols) : trend;
+    const surface = new THREE.Mesh(terrain.geometry.clone(), terrain.material);
+    surface.geometry.computeBoundingBox();
+    const stroke: DemBrushStroke = {
+      pointer: event.pointerId, terrain, surface, extent: brushExtent, mode: activeBrush, strength: brush.strength / 100,
+      weights: new Float32Array(rows * cols), segments: [], trend, previewTrend,
+    };
+    brushStrokeRef.current = stroke;
+    paintBrush(stroke, point);
+  };
+
+  const finishBrush = (pointer: number, commit: boolean) => {
+    const stroke = brushStrokeRef.current;
+    if (!stroke || stroke.pointer !== pointer) return;
+    brushStrokeRef.current = null;
+    brushOutlineDirty.current = true;
+    const positions = stroke.terrain.geometry.attributes.position;
+    positions.array.set(stroke.surface.geometry.attributes.position.array);
+    positions.needsUpdate = true;
+    brushNormalsDirty.current = true;
+    needsDraw.current = true;
+    stroke.surface.geometry.dispose();
+    const mount = mountRef.current;
+    if (mount?.hasPointerCapture(pointer)) mount.releasePointerCapture(pointer);
+    if (!commit) return;
+
+    const grid = processDemStroke(displayGrid.elevations, stroke.mode, stroke.strength,
+      stroke.extent, stroke.segments, stroke.trend, displayGrid.validDemSamples);
+    const elevations = displayGrid === data ? grid.elevations :
+      sampleMesh(grid, data.elevations.length, data.elevations[0].length);
+    const range = demElevationRange(elevations);
+    const reliefFloor = Math.min(originalRelief, Math.max(minimumDemReliefMeters, originalRelief * .12));
+    if (!range || Math.min(range.relief, grid.maxElevation - grid.minElevation) < reliefFloor - 1e-8) {
+      setBrushMessage("这一笔会使地形起伏过小，请减小画笔大小或强度。");
+      return;
+    }
+    if (!grid.affected) {
+      setBrushMessage("这一笔未改变地形。");
+      return;
+    }
+    const next = { ...data, elevations, minElevation: range.minElevation, maxElevation: range.maxElevation };
+    if (displayGrid !== data) surfaceGrids.set(next, grid);
+    setEdits({ source: originalData, history: [...(history ?? []).slice(-19), next] });
+    setBrushMessage("");
+  };
+
+  const exitBrush = () => {
+    const pointer = brushStrokeRef.current?.pointer;
+    if (pointer !== undefined) finishBrush(pointer, false);
+    setBrush({ ...brush, mode: null });
+  };
+
   useEffect(() => {
     const mount = mountRef.current;
     if (!mount || data.elevations.length < 2 || (data.elevations[0]?.length ?? 0) < 2) return;
@@ -1932,6 +2128,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
 
     const syncViewAngles = () => {
       needsDraw.current = true;
+      brushOutlineDirty.current = true;
       const azimuth = Math.round(180 - THREE.MathUtils.radToDeg(controls.getAzimuthalAngle())) % 360;
       const altitude = Math.round(90 - THREE.MathUtils.radToDeg(controls.getPolarAngle()));
       setViewAngles(current => current.azimuth === azimuth && current.altitude === altitude
@@ -1977,6 +2174,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     terrain.castShadow = true;
     terrain.receiveShadow = true;
     scene.add(terrain);
+    terrainMeshRef.current = terrain;
 
     const rockMaps = new Map<RockMaterialId, RockPreview["maps"]>();
     const rockPreviews: RockPreview[] = [];
@@ -2018,15 +2216,40 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       fitPreviewAspect(camera, width, height);
       renderer.setSize(width, height);
       needsDraw.current = true;
+      brushOutlineDirty.current = true;
     });
     resizeObserver.observe(mount);
 
+    const brushRows = model.elevations.length;
+    const brushCols = model.elevations[0].length;
     let frameId = 0;
     const animate = () => {
       controls.update();
       if (needsDraw.current && mount.getAttribute("aria-hidden") !== "true") {
+        if (brushNormalsDirty.current) {
+          terrain.geometry.computeVertexNormals();
+          brushNormalsDirty.current = false;
+        }
         renderer.render(scene, camera);
         needsDraw.current = false;
+      }
+      if (brushOutlineDirty.current) {
+        brushOutlineDirty.current = false;
+        const outline = brushOutlineRef.current;
+        const pointer = brushPointerRef.current;
+        const stroke = brushStrokeRef.current;
+        const extent = stroke?.extent ?? brushExtentRef.current;
+        if (outline && pointer && extent) {
+          const rect = mount.getBoundingClientRect();
+          const point = stroke ? stroke.lastPoint : terrainPointAtPointer(pointer, rect, camera, terrain);
+          if (point && rect.width > 0 && rect.height > 0) {
+            outline.setAttribute("d", brushOutlinePath(point, extent, rect, camera, terrain, brushRows, brushCols));
+          } else {
+            outline.removeAttribute("d");
+          }
+        } else {
+          outline?.removeAttribute("d");
+        }
       }
       frameId = requestAnimationFrame(animate);
     };
@@ -2035,6 +2258,14 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     return () => {
       cancelAnimationFrame(frameId);
       resizeObserver.disconnect();
+      const stroke = brushStrokeRef.current;
+      if (stroke) {
+        brushStrokeRef.current = null;
+        stroke.surface.geometry.dispose();
+        if (mount.hasPointerCapture(stroke.pointer)) mount.releasePointerCapture(stroke.pointer);
+      }
+      brushNormalsDirty.current = false;
+      terrainMeshRef.current = null;
       viewStateRef.current = {
         data: originalData,
         position: camera.position.clone(),
@@ -2172,14 +2403,21 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
         data-settings-side={settingsPosition.dockSide ?? "right"}>
         <div className={styles.terrainPreview}>
           <div className={styles.previewToolbar}>
-            <span className={styles.sectionStatus}>{{
-              inferred: "推测剖面",
-              schematic: "示意剖面",
-              column: "区域层序 · 界面示意",
-              single: "单层示意",
-            }[contactMode]}</span>
+            {onReturnToMap ? (
+              <button className={styles.returnToMap} type="button" onClick={onReturnToMap}>返回地图</button>
+            ) : (
+              <span className={styles.sectionStatus}>{{
+                inferred: "推测剖面",
+                schematic: "示意剖面",
+                column: "区域层序 · 界面示意",
+                single: "单层示意",
+              }[contactMode]}</span>
+            )}
             <div className={styles.previewGestures} aria-label="三维预览操作">
-              <span>左键拖动旋转</span>
+              {activeBrush ? <>
+                <span>按住拖动涂抹地表</span>
+                <button className={styles.returnToMap} type="button" onClick={exitBrush}>退出画笔</button>
+              </> : <span>左键拖动旋转</span>}
               <span><kbd>Shift</kbd> + 左键拖动平移</span>
               <span>滚轮缩放</span>
             </div>
@@ -2282,7 +2520,28 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
           </details>
           </section>
           <div className={styles.terrainStage}>
-            <div ref={mountRef} className={styles.threeCanvas} />
+            <div ref={mountRef} className={styles.threeCanvas} data-dem-brush={Boolean(activeBrush)}
+              role={activeBrush ? "group" : undefined} aria-label={activeBrush ? "DEM 画笔工作区" : undefined}
+              tabIndex={activeBrush ? 0 : undefined} onPointerDownCapture={beginBrush}
+              onPointerEnter={trackBrushPointer} onPointerLeave={hideBrushOutline}
+              onPointerMove={event => {
+                trackBrushPointer(event);
+                const stroke = brushStrokeRef.current;
+                if (stroke?.pointer === event.pointerId) paintBrush(stroke, hitTerrain(event, stroke.surface));
+              }}
+              onPointerUp={event => {
+                const stroke = brushStrokeRef.current;
+                if (stroke?.pointer !== event.pointerId) return;
+                paintBrush(stroke, hitTerrain(event, stroke.surface));
+                finishBrush(event.pointerId, true);
+                if (event.pointerType === "touch") hideBrushOutline();
+              }}
+              onPointerCancel={event => { finishBrush(event.pointerId, false); hideBrushOutline(); }}
+              onLostPointerCapture={event => finishBrush(event.pointerId, false)}
+              onKeyDown={event => { if (event.key === "Escape") exitBrush(); }} />
+            {activeBrush && <svg className={styles.demBrushOutline} aria-hidden="true" focusable="false">
+              <path ref={brushOutlineRef} />
+            </svg>}
           </div>
           {usesImagery && imageReady && renderSurfaceTextureOption?.attribution && (
             <div className={styles.surfaceAttribution}>{renderSurfaceTextureOption.attribution}</div>
@@ -2690,7 +2949,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
         </div>
         <div>
           <h3 className={styles.basemapHeading}>DEM</h3>
-          <label>DEM 强化 {verticalExaggeration.toFixed(1)}x
+          <label title="整体抬高地表起伏">DEM 强化 {verticalExaggeration.toFixed(1)}x
             <input
               aria-label="DEM 强化"
               type="range"
@@ -2702,24 +2961,19 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
             />
           </label>
         <DemProcessingPanel
-          current={displayGrid}
-          baseElevation={originalGrid.minElevation}
-          originalRelief={originalGrid.maxElevation - originalGrid.minElevation}
+          settings={brush}
+          onChange={setBrush}
+          hasData={hasBrushData}
           canUndo={Boolean(history?.length)}
-          onApply={(grid) => {
-            const { elevations, minElevation, maxElevation } = grid;
-            const next = { ...data, elevations, minElevation, maxElevation };
-            if (displayGrid !== data) {
-              next.elevations = sampleMesh(grid, data.elevations.length, data.elevations[0].length);
-              const range = demElevationRange(next.elevations)!;
-              next.minElevation = range.minElevation;
-              next.maxElevation = range.maxElevation;
-              surfaceGrids.set(next, grid);
-            }
-            setEdits({ source: originalData, history: [...(history ?? []).slice(-19), next] });
+          message={brushMessage}
+          onUndo={() => {
+            setEdits({ source: originalData, history: history?.slice(0, -1) ?? [] });
+            setBrushMessage("");
           }}
-          onUndo={() => setEdits({ source: originalData, history: history?.slice(0, -1) ?? [] })}
-          onReset={() => setEdits(undefined)}
+          onReset={() => {
+            setEdits(undefined);
+            setBrushMessage("");
+          }}
         />
         </div>
       </div>

@@ -1,8 +1,6 @@
 "use client";
 
-import { useState } from "react";
-import { minimumDemReliefMeters, processDem, type DemAdjustment } from "../lib/dem-processing";
-import type { TerrainBlockData } from "./TerrainBlock3D";
+import type { DemAdjustment } from "../lib/dem-processing";
 import styles from "./MapSelector.module.css";
 
 const adjustments = [
@@ -11,54 +9,45 @@ const adjustments = [
   { value: "smooth", label: "柔滑" },
 ] as const;
 
+export interface DemBrushSettings {
+  mode: DemAdjustment | null;
+  strength: number;
+  size: number;
+}
+
 interface Props {
-  current: Pick<TerrainBlockData, "elevations" | "validDemSamples" | "minElevation" | "maxElevation">;
-  baseElevation: number;
-  originalRelief: number;
+  settings: DemBrushSettings;
+  onChange: (settings: DemBrushSettings) => void;
+  hasData: boolean;
   canUndo: boolean;
-  onApply: (result: ReturnType<typeof processDem>) => void;
+  message: string;
   onUndo: () => void;
   onReset: () => void;
 }
 
-export default function DemProcessingPanel({ current, baseElevation, originalRelief, canUndo, onApply, onUndo, onReset }: Props) {
-  const [strength, setStrength] = useState(35);
-  const [message, setMessage] = useState("");
-  const valid = current.validDemSamples;
-  const hasData = !valid || valid.some(row => row.some(Boolean));
-
-  const apply = (adjustment: DemAdjustment) => {
-    const reliefFloor = Math.min(originalRelief, Math.max(minimumDemReliefMeters, originalRelief * .12));
-    const currentRelief = current.maxElevation - current.minElevation;
-    const requested = strength / 100;
-    const amount = adjustment === "lighten" && currentRelief > 0
-      ? Math.min(requested, Math.max(0, 1 - reliefFloor / currentRelief))
-      : requested;
-    const result = processDem(current.elevations, adjustment, amount, baseElevation, valid);
-    if (result.maxElevation - result.minElevation < reliefFloor - 1e-8) {
-      setMessage("这次调整会压平地形，请降低强度。");
-      return;
-    }
-    if (result.affected) onApply(result);
-    setMessage(amount < requested ? "已保留最低起伏，防止地形压平。"
-      : result.affected ? "" : "当前地形没有可调整的起伏。");
-  };
-
+export default function DemProcessingPanel({ settings, onChange, hasData, canUndo, message, onUndo, onReset }: Props) {
+  const { mode, strength, size } = settings;
   return (
     <div>
-      <p>DEM 局部处理{canUndo ? " · 已应用" : ""}</p>
-      <label>强度 {strength}%
-        <input type="range" min="1" max="100" value={strength}
-          onChange={event => setStrength(Number(event.target.value))} />
-      </label>
-      <div className={styles.renderPresets} role="group" aria-label="地形调整">
+      <h4>DEM 局部调整</h4>
+      <p>在地块表面按住拖动。加深让山脊更高、沟谷更深，减淡收弱起伏，柔滑平顺细节。</p>
+      <div className={styles.renderPresets} role="group" aria-label="地形画笔">
         {adjustments.map(({ value, label }) => (
-          <button key={value} type="button" disabled={!hasData} onClick={() => apply(value)}>{label}</button>
+          <button key={value} type="button" disabled={!hasData} aria-pressed={mode === value}
+            onClick={() => onChange({ ...settings, mode: mode === value ? null : value })}>{label}</button>
         ))}
       </div>
+      <label>画笔大小 {size}%
+        <input type="range" min="4" max="36" value={size} aria-label="画笔大小"
+          onChange={event => onChange({ ...settings, size: Number(event.target.value) })} />
+      </label>
+      <label>强度 {strength}%
+        <input type="range" min="1" max="100" value={strength} aria-label="画笔强度"
+          onChange={event => onChange({ ...settings, strength: Number(event.target.value) })} />
+      </label>
       <div className={styles.demHistory} role="group" aria-label="调整记录">
-        <button type="button" disabled={!canUndo} onClick={() => { onUndo(); setMessage(""); }}>撤销</button>
-        <button type="button" disabled={!canUndo} onClick={() => { onReset(); setMessage(""); }}>恢复全部</button>
+        <button type="button" disabled={!canUndo} onClick={onUndo}>撤销</button>
+        <button type="button" disabled={!canUndo} onClick={onReset}>恢复全部</button>
       </div>
       {(!hasData || message) && <p role="status">{hasData ? message : "该选区暂无有效 DEM。"}</p>}
     </div>

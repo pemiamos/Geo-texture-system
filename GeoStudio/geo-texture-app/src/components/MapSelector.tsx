@@ -1360,15 +1360,16 @@ export default function MapSelector() {
         hidden={!profileOpen}
         style={profileOpen && !terrainWorkspaceOpen && profileHeight != null ? { height: profileHeight } : undefined}
       >
-        <div className={styles.profileHeader}>
-          <h3>{terrainBlock || isRenderingBlock || terrainError ? "DEM + 地下岩层 3D 地块" : "AI 生成的地下地质剖面"}</h3>
-          {terrainWorkspaceOpen && <button className={styles.exportBtn} type="button" onClick={() => setReturnToMap(true)}>返回地图</button>}
-          {hasProfile && !terrainWorkspaceOpen && (
-            <button className={styles.exportBtn}>
-              <Download size={14} /> 导出 SVG
-            </button>
-          )}
-        </div>
+        {!terrainBlock && !isRenderingBlock && !terrainError && (
+          <div className={styles.profileHeader}>
+            <h3>AI 生成的地下地质剖面</h3>
+            {hasProfile && (
+              <button className={styles.exportBtn}>
+                <Download size={14} /> 导出 SVG
+              </button>
+            )}
+          </div>
+        )}
 
         <div className={styles.profileContent}>
           {(isEstimating || isRenderingBlock) && (
@@ -1401,7 +1402,7 @@ export default function MapSelector() {
 
           {terrainError && <div className={styles.loader} role="alert">{terrainError}</div>}
           {terrainBlock && !isRenderingBlock && (
-            <TerrainBlock3D data={terrainBlock} />
+            <TerrainBlock3D data={terrainBlock} onReturnToMap={() => setReturnToMap(true)} />
           )}
 
           <svg

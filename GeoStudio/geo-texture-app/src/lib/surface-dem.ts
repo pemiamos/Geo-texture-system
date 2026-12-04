@@ -70,7 +70,7 @@ export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source:
 }
 
 // Match the editable mesh to the same elevations used for its shaded surface.
-export function sampleMesh(grid: Grid, rows: number, cols: number) {
+export function sampleMesh(grid: Pick<Grid, "elevations">, rows: number, cols: number) {
   const z = grid.elevations, lastY = z.length-1, lastX = z[0].length-1;
   return Array.from({length:rows},(_,row)=>{
     const y = row*lastY/(rows-1), top = Math.floor(y), bottom=Math.min(lastY,top+1), fy=y-top;
