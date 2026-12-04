@@ -1,23 +1,25 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { Download } from "lucide-react";
 import type { Geometry } from "geojson";
 import { contours } from "d3";
 import sectionMaterial from "../config/section-material.json";
-import { sectionContactOffset } from "../lib/section-contacts";
+import { bedrockDepthSourceUrl, createSectionVolume, isBedrockDepthGrid, sampleSectionGround, sampleSectionSides, sectionContactMode, type SectionDimensions } from "../lib/section-volume";
 import { getSectionThickness, type ThicknessRange } from "../lib/section-thickness";
-import { rockMapTypes, rockMaterialForLayer, rockMaterials, rockMaterialSource, rockTextureOffset, type RockMaterialId } from "../lib/rock-materials";
+import { rockMapTypes, rockMapUrl, rockMaterialForLayer, rockMaterials, rockMaterialSource, rockTextureOffset, type RockMaterialId } from "../lib/rock-materials";
 import { taishanRegionalSource } from "../lib/geology-sources";
 import { blenderDemMaxSide, demElevationRange, demExtentMeters } from "../lib/dem-processing";
 import { sampleMesh, surfaceGrids } from "../lib/surface-dem";
-import { hydroPalettes, meanSeaSurface } from "../lib/atlas-water";
+import { buildEsriImagery, normalizedMercatorYForTexture, type ImageryTileProgress } from "../lib/esri-imagery";
+import { hydroPalettes, waterColors, meanSeaSurface, type WaterStyle } from "../lib/atlas-water";
 import { loadBuildingCoverage, type Settlement } from "../lib/hydro-data";
 import { buildingsAtDensity, type BuildingDensity, type UrbanData } from "../lib/urban-data";
 import { buildUrbanMeshes, initialUrban, packBuildingMesh, type UrbanStyle } from "../lib/urban-render";
-import { composeAtlas, initialAtlas, isAtlas, mountainRamps, rampGradient, atlasCanvas, type AtlasSettings, type AtlasMode, type Ramp } from "../lib/atlas-surface";
+import { composeAtlas, initialAtlas, applySatelliteColor, cartographicSatellite, originalSatellite, woodlandSettings, isAtlas, atlasCanvas, type AtlasSettings, type AtlasMode } from "../lib/atlas-surface";
+import MountainRampPicker from "./MountainRampPicker";
 import DemProcessingPanel from "./DemProcessingPanel";
 import styles from "./MapSelector.module.css";
 
@@ -26,6 +28,7 @@ export interface TerrainLayer {
   color: string;
   textureFile?: string;
   lithology?: string | null;
+  lithologyType?: string;
   rockBasis?: "name" | "surface" | "inferred" | "schematic";
   rockMaterial?: RockMaterialId | null;
   macrostratThickness?: ThicknessRange;
@@ -65,6 +68,7 @@ export interface TerrainBlockData {
   surfaceTextureLabel?: string;
   surfaceAttribution?: string;
   surfaceTextures?: SurfaceTextureOption[];
+  esriTileProgress?: ImageryTileProgress;
   gridBaseTexture?: SurfaceTextureOption;
   waterFeatures?: TerrainWaterFeature[];
   waterSource?: string;
@@ -76,15 +80,8 @@ interface TerrainBlock3DProps {
   data: TerrainBlockData;
 }
 
-interface TerrainDimensions {
-  width: number;
-  depth: number;
-  elevationScale: number;
-  baseElevation: number;
+interface TerrainDimensions extends SectionDimensions {
   reliefHeight: number;
-  layerBoundaries: number[];
-  schematicContacts: boolean;
-  sectionTopY: number;
 }
 
 interface SurfaceTextureSettings {
@@ -106,9 +103,35 @@ interface SurfaceTextureSettings {
 
 
 type ExportQuality = "normal" | "publication";
-type SurfaceRenderMode = AtlasMode | "photo" | "grid" | "hybrid" | "contour";
+const terrainEffects = [
+  { mode: "ramp", label: "DEM 色带", requiresImage: false },
+  { mode: "grid", label: "网格", requiresImage: true },
+  { mode: "contour", label: "等高线", requiresImage: false },
+  { mode: "hybrid", label: "网格混合", requiresImage: true },
+] as const;
+type SurfaceRenderMode = AtlasMode | (typeof terrainEffects)[number]["mode"];
+
+const demPresets: readonly {
+  id: string;
+  label: string;
+  settings: Partial<AtlasSettings> & Pick<AtlasSettings, "overlay">;
+}[] = [
+  {
+    id: "woodland", label: "林地晕渲",
+    settings: woodlandSettings,
+  },
+  {
+    id: "bare-rock", label: "裸岩晕渲",
+    settings: { ramp: "pamir", blend: "soft-light", overlay: .55, shade: .63, azimuth: 300, altitude: 34, soloShade: false },
+  },
+  {
+    id: "dem", label: "纯 DEM 精绘",
+    settings: { overlay: 0, shade: .59, landform: .62, contours: true, azimuth: 315, altitude: 40, soloShade: false },
+  },
+];
 
 const maxPlanSize = 16;
+const staticSite = process.env.NEXT_PUBLIC_GEOSTUDIO_STATIC === "1";
 
 
 const defaultTerrainVerticalExaggeration = 2.2;
@@ -123,14 +146,9 @@ const normalExportTextureMinSize = 1024;
 const exportTextureMaxSize = 4096;
 const exportTextureMinSize = 1536;
 const mapboxStaticImageMaxSize = 1280;
-const esriImageryTileUrl = "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-const maxEsriTextureZoom = 17;
-const minEsriTextureZoom = 8;
-const esriTileSize = 256;
 const defaultSatelliteTextureContrast = 1.2;
 const defaultSatelliteTextureSaturation = 1.38;
 const satelliteTextureBrightness = 1.04;
-const defaultSurfaceRenderMode: SurfaceRenderMode = "atlas";
 const defaultGridLineColor = "#7fbe73";
 const defaultGridFillColor = "#f5fbef";
 const defaultGridPatchColor = "#70b967";
@@ -196,14 +214,7 @@ function getTerrainDimensions(data: TerrainBlockData, verticalExaggeration: numb
   const elevationScale = elevationRange > 0
     ? clamp(proportionalRelief, minVisibleTerrainReliefHeight, reliefLimit) / elevationRange
     : 0;
-  const section = getSectionThickness(data.layers);
   const sectionTopY = Math.min(0, (data.minElevation - reference.minElevation) * elevationScale);
-  const layerBoundaries = [0];
-  let layerFraction = 0;
-  for (const fraction of section.fractions) {
-    layerFraction += fraction;
-    layerBoundaries.push(layerFraction * .18 * maxPlanSize);
-  }
 
   return {
     width: Math.max(0.001, widthMeters * scale),
@@ -211,8 +222,6 @@ function getTerrainDimensions(data: TerrainBlockData, verticalExaggeration: numb
     elevationScale,
     baseElevation: reference.minElevation,
     reliefHeight: Math.max(0, (data.maxElevation - reference.minElevation) * elevationScale),
-    layerBoundaries,
-    schematicContacts: section.sourced === 0 && data.layers.length > 1,
     sectionTopY,
   };
 }
@@ -226,14 +235,14 @@ function elevationRatio(data: TerrainBlockData, elevation: number) {
   return (elevation - data.minElevation) / range;
 }
 
-function layerBoundaryY(dimensions: TerrainDimensions, elevation: number, boundary: number, x: number, z: number) {
-  if (boundary === 0) return normalizedElevation(dimensions, elevation);
-  const offset = dimensions.schematicContacts ? sectionContactOffset(dimensions.layerBoundaries, boundary, x, z) : 0;
-  return dimensions.sectionTopY - dimensions.layerBoundaries[boundary] + offset;
+function fitPreviewAspect(camera: THREE.PerspectiveCamera, width: number, height: number) {
+  camera.aspect = width / height;
+  camera.zoom = 0.88 * Math.min(1, camera.aspect / (4 / 3));
+  camera.updateProjectionMatrix();
 }
 
 function loadRockMap(loader: THREE.TextureLoader, rock: RockMaterialId, map: (typeof rockMapTypes)[number], onLoad: () => void) {
-  const texture = loader.load(`/api/rock-material/${rock}/${map}`, onLoad);
+  const texture = loader.load(rockMapUrl(rock, map), onLoad);
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
   if (map === "BaseColor") texture.colorSpace = THREE.SRGBColorSpace;
@@ -286,15 +295,6 @@ function configureSurfaceTexture(texture: THREE.Texture, maxAnisotropy: number) 
   texture.anisotropy = Math.min(maxAnisotropy, 8);
 }
 
-function normalizedMercatorX(lng: number) {
-  return (lng + 180) / 360;
-}
-
-function normalizedMercatorYForTexture(lat: number) {
-  const clampedLat = Math.min(Math.max(lat, -85.05112878), 85.05112878);
-  return (1 - Math.log(Math.tan(Math.PI / 4 + (clampedLat * Math.PI) / 360)) / Math.PI) / 2;
-}
-
 function getSurfaceTextureSize(bounds: TerrainBlockData["bounds"], maxSize: number) {
   const xSpan = Math.max(Math.abs(((bounds.east - bounds.west) * Math.PI) / 180), 0.000001);
   const ySpan = Math.max(
@@ -314,107 +314,6 @@ function getSurfaceTextureSize(bounds: TerrainBlockData["bounds"], maxSize: numb
     width: Math.round(clamp(maxSize * aspect, 256, maxSize)),
     height: maxSize,
   };
-}
-
-function chooseEsriTextureZoom(bounds: TerrainBlockData["bounds"], targetWidth: number, targetHeight: number) {
-  const westX = normalizedMercatorX(bounds.west);
-  const eastX = normalizedMercatorX(bounds.east);
-  const northY = normalizedMercatorYForTexture(bounds.north);
-  const southY = normalizedMercatorYForTexture(bounds.south);
-  const xSpan = Math.max(eastX - westX, 0.000001);
-  const ySpan = Math.max(southY - northY, 0.000001);
-  const requiredScale = Math.max(targetWidth / xSpan, targetHeight / ySpan);
-  return clamp(Math.ceil(Math.log2(requiredScale / 256)), minEsriTextureZoom, maxEsriTextureZoom);
-}
-
-function loadImage(url: string) {
-  return new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.crossOrigin = "anonymous";
-    image.onload = () => resolve(image);
-    image.onerror = reject;
-    image.src = url;
-  });
-}
-
-async function buildEsriImageryTextureDataUrl(bounds: TerrainBlockData["bounds"], maxTextureSize: number) {
-  const { width, height } = getSurfaceTextureSize(bounds, maxTextureSize);
-  const zoom = chooseEsriTextureZoom(bounds, width, height);
-  const tileCount = 2 ** zoom;
-  const westWorld = normalizedMercatorX(bounds.west) * tileCount;
-  const eastWorld = normalizedMercatorX(bounds.east) * tileCount;
-  const northWorld = normalizedMercatorYForTexture(bounds.north) * tileCount;
-  const southWorld = normalizedMercatorYForTexture(bounds.south) * tileCount;
-  const minTileX = Math.floor(westWorld);
-  const maxTileX = Math.ceil(eastWorld) - 1;
-  const minTileY = Math.floor(northWorld);
-  const maxTileY = Math.ceil(southWorld) - 1;
-  const mosaicWidth = Math.max((maxTileX - minTileX + 1) * esriTileSize, esriTileSize);
-  const mosaicHeight = Math.max((maxTileY - minTileY + 1) * esriTileSize, esriTileSize);
-  const mosaicCanvas = document.createElement("canvas");
-  mosaicCanvas.width = mosaicWidth;
-  mosaicCanvas.height = mosaicHeight;
-  const mosaicContext = mosaicCanvas.getContext("2d");
-  if (!mosaicContext) return undefined;
-
-  mosaicContext.fillStyle = "#d8e0d2";
-  mosaicContext.fillRect(0, 0, mosaicWidth, mosaicHeight);
-  mosaicContext.imageSmoothingEnabled = false;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) return undefined;
-
-  context.fillStyle = "#d8e0d2";
-  context.fillRect(0, 0, width, height);
-
-  const tileJobs: Promise<void>[] = [];
-
-  for (let tileX = minTileX; tileX <= maxTileX; tileX++) {
-    for (let tileY = minTileY; tileY <= maxTileY; tileY++) {
-      const wrappedX = ((tileX % tileCount) + tileCount) % tileCount;
-      if (tileY < 0 || tileY >= tileCount) continue;
-
-      const url = esriImageryTileUrl
-        .replace("{z}", String(zoom))
-        .replace("{y}", String(tileY))
-        .replace("{x}", String(wrappedX));
-
-      tileJobs.push(loadImage(url).then((image) => {
-        const left = (tileX - minTileX) * esriTileSize;
-        const top = (tileY - minTileY) * esriTileSize;
-        mosaicContext.drawImage(image, left, top, esriTileSize, esriTileSize);
-      }).catch(() => undefined));
-    }
-  }
-
-  await Promise.all(tileJobs);
-
-  const sourceX = (westWorld - minTileX) * esriTileSize;
-  const sourceY = (northWorld - minTileY) * esriTileSize;
-  const sourceWidth = Math.min(Math.max((eastWorld - westWorld) * esriTileSize, 1), mosaicWidth - sourceX);
-  const sourceHeight = Math.min(Math.max((southWorld - northWorld) * esriTileSize, 1), mosaicHeight - sourceY);
-  context.imageSmoothingEnabled = true;
-  context.imageSmoothingQuality = "high";
-  context.drawImage(
-    mosaicCanvas,
-    sourceX,
-    sourceY,
-    sourceWidth,
-    sourceHeight,
-    0,
-    0,
-    width,
-    height,
-  );
-
-  try {
-    return canvas.toDataURL("image/png");
-  } catch {
-    return undefined;
-  }
 }
 
 function buildMapboxExportTextureUrl(option: SurfaceTextureOption, bounds: TerrainBlockData["bounds"], maxTextureSize: number) {
@@ -442,6 +341,7 @@ async function buildExportSurfaceTextureUrl(
   exportHeight: number,
   textureMinSize: number,
   textureMaxSize: number,
+  preview?: ImageryTileProgress,
 ) {
   const requestedMaxSize = clamp(
     Math.ceil(Math.max(exportWidth, exportHeight) * 0.75),
@@ -450,7 +350,11 @@ async function buildExportSurfaceTextureUrl(
   );
 
   if (option.provider === "esri" || option.id === "esri") {
-    return await buildEsriImageryTextureDataUrl(bounds, requestedMaxSize) ?? option.url;
+    const imagery = await buildEsriImagery(bounds, getSurfaceTextureSize(bounds, requestedMaxSize), { maxZoom: 17 });
+    if (!imagery?.url || (preview?.total && preview.loaded / preview.total > imagery.progress.loaded / imagery.progress.total)) {
+      return option.url;
+    }
+    return imagery.url;
   }
 
   if (option.provider === "mapbox" || option.id === "mapbox") {
@@ -1251,6 +1155,33 @@ function atlasPlates(data: TerrainBlockData, settings: AtlasSettings, mode: Atla
   return composeAtlas(data, settings, mode, projected, width, height, rendered, urbanData);
 }
 
+function drawContourSurface(
+  context: CanvasRenderingContext2D,
+  data: TerrainBlockData,
+  width: number,
+  height: number,
+  settings: SurfaceTextureSettings,
+  mapImage?: HTMLImageElement | null,
+  satellitePixels?: Uint8ClampedArray,
+) {
+  if (settings.contourBasemap === "map" && mapImage) {
+    context.save();
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = "high";
+    drawSatelliteOnDemGrid(context, mapImage, data.bounds, mapImage.naturalWidth, mapImage.naturalHeight);
+    context.fillStyle = "rgba(255,255,255,0.16)";
+    context.fillRect(0, 0, width, height);
+    context.restore();
+  } else {
+    drawHypsometricBasemap(context, data, width, height, settings);
+  }
+  drawContourLines(context, data, width, height, settings);
+  if (satellitePixels) {
+    drawDetectedWaterOverlay(context, satellitePixels, width, height, settings.waterColor, settings.waterOpacity, 0.95);
+  }
+  drawWaterFeatures(context, data, width, height, settings.waterColor, settings.waterOpacity);
+}
+
 function renderSurfaceTexture(
   sourceTexture: THREE.Texture,
   maxAnisotropy: number,
@@ -1284,9 +1215,12 @@ function renderSurfaceTexture(
 
   try {
     drawSatelliteOnDemGrid(context, image, data.bounds, width, height);
+    const sourcePixels = context.getImageData(0, 0, width, height).data;
+    if (settings.renderMode === "hybrid" || (settings.renderMode === "grid" && !data.gridBaseTexture)) {
+      applySatelliteColor(canvas, settings.atlas);
+    }
     const imageData = context.getImageData(0, 0, width, height);
     const pixels = imageData.data;
-    const sourcePixels = new Uint8ClampedArray(pixels);
     const fillColor = parseHexColor(settings.gridFillColor);
     const patchColor = parseHexColor(settings.gridPatchColor);
 
@@ -1338,26 +1272,8 @@ function renderSurfaceTexture(
 
     context.putImageData(imageData, 0, 0);
     if (settings.renderMode === "contour") {
-      // 等高线底图：真实地图(Mapbox outdoors) 或 DEM 高程设色+山体阴影，再叠等高线 + OSM 水系
-      if (settings.contourBasemap === "map" && contourBaseImage) {
-        context.save();
-        context.imageSmoothingEnabled = true;
-        context.imageSmoothingQuality = "high";
-        drawSatelliteOnDemGrid(context, contourBaseImage, data.bounds, contourBaseImage.naturalWidth, contourBaseImage.naturalHeight);
-        // 轻微提亮，让等高线/标注更突出
-        context.globalAlpha = 0.16;
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, width, height);
-        context.restore();
-      } else {
-        drawHypsometricBasemap(context, data, width, height, settings);
-      }
-      drawContourLines(context, data, width, height, settings);
-      // 大型水体（如湖泊）：从卫星影像识别并按统一水体色填充。等高线底图没有卫星蓝打底，
-      // 故用更高的填充强度让水体清晰可见（颜色与其它模式一致）。
-      drawDetectedWaterOverlay(context, sourcePixels, width, height, settings.waterColor, settings.waterOpacity, 0.95);
-      drawWaterFeatures(context, data, width, height, settings.waterColor, settings.waterOpacity);
-    } else if (settings.renderMode !== "photo") {
+      drawContourSurface(context, data, width, height, settings, contourBaseImage, sourcePixels);
+    } else {
       drawTerrainFacets(context, data, width, height, settings);
       // 网格模式底图被网格填充色盖住、没有卫星蓝打底，水体用更高强度填充；混合模式仍叠在卫星上，保持轻。
       drawDetectedWaterOverlay(
@@ -1428,9 +1344,7 @@ function buildTerrainGeometry(data: TerrainBlockData, dimensions: TerrainDimensi
   return geometry;
 }
 
-function buildLayerSideGeometry(data: TerrainBlockData, layerIndex: number, dimensions: TerrainDimensions, [offsetU, offsetV]: [number, number]) {
-  const rows = data.elevations.length;
-  const cols = data.elevations[0]?.length ?? 0;
+function buildLayerSideGeometry(sides: ReturnType<typeof sampleSectionSides>, layerIndex: number, dimensions: TerrainDimensions, [offsetU, offsetV]: [number, number]) {
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
@@ -1438,23 +1352,17 @@ function buildLayerSideGeometry(data: TerrainBlockData, layerIndex: number, dime
   const repeats = Math.max(1, Math.round(perimeter / sectionMaterial.tileSize));
   let distance = 0;
 
-  const pushEdgePoint = (row: number, col: number, u: number) => {
-    const x = (col / (cols - 1) - 0.5) * dimensions.width;
-    const z = (row / (rows - 1) - 0.5) * dimensions.depth;
-    const elevation = data.elevations[row][col];
-    const topY = layerBoundaryY(dimensions, elevation, layerIndex, x, z);
-    const bottomY = layerBoundaryY(dimensions, elevation, layerIndex + 1, x, z);
-    positions.push(x, topY, z, x, bottomY, z);
-    uvs.push(u + offsetU, topY / sectionMaterial.tileSize + offsetV,
-      u + offsetU, bottomY / sectionMaterial.tileSize + offsetV);
-  };
-
-  const addStrip = (points: Array<[number, number]>) => {
+  sides.forEach((points, side) => {
     const base = positions.length / 3;
-    const extent = points[0][0] === points.at(-1)?.[0] ? dimensions.width : dimensions.depth;
-    points.forEach(([row, col], pointIndex) => {
-      const u = (distance + pointIndex / Math.max(points.length - 1, 1) * extent) / perimeter * repeats;
-      pushEdgePoint(row, col, u);
+    const extent = side % 2 === 0 ? dimensions.width : dimensions.depth;
+    points.forEach(({ u, v, heights }, index) => {
+      const x = (u - .5) * dimensions.width;
+      const z = (v - .5) * dimensions.depth;
+      const topY = heights[layerIndex];
+      const bottomY = heights[layerIndex + 1];
+      const textureU = (distance + index / (points.length - 1) * extent) / perimeter * repeats + offsetU;
+      positions.push(x, topY, z, x, bottomY, z);
+      uvs.push(textureU, topY / sectionMaterial.tileSize + offsetV, textureU, bottomY / sectionMaterial.tileSize + offsetV);
     });
     distance += extent;
     for (let i = 0; i < points.length - 1; i++) {
@@ -1462,14 +1370,10 @@ function buildLayerSideGeometry(data: TerrainBlockData, layerIndex: number, dime
       const b = a + 1;
       const c = a + 2;
       const d = a + 3;
-      indices.push(a, b, c, c, b, d);
+      if (points[i].heights[layerIndex] > points[i].heights[layerIndex + 1]) indices.push(a, b, c);
+      if (points[i + 1].heights[layerIndex] > points[i + 1].heights[layerIndex + 1]) indices.push(c, b, d);
     }
-  };
-
-  addStrip(Array.from({ length: cols }, (_, col) => [0, col]));
-  addStrip(Array.from({ length: rows }, (_, row) => [row, cols - 1]));
-  addStrip(Array.from({ length: cols }, (_, col) => [rows - 1, cols - 1 - col]));
-  addStrip(Array.from({ length: rows }, (_, row) => [rows - 1 - row, 0]));
+  });
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -1509,7 +1413,6 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const surfaceMaterialRef = useRef<THREE.MeshStandardMaterial | null>(null);
-  const surfaceSourceTextureRef = useRef<THREE.Texture | null>(null);
   const enhancedSurfaceTextureRef = useRef<THREE.Texture | null>(null);
   const maxAnisotropyRef = useRef(1);
   const viewStateRef = useRef<{
@@ -1521,7 +1424,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const ambientLightRef = useRef<THREE.HemisphereLight | null>(null);
   const lightingRef = useRef<TerrainLighting>(lightingPresets[0]);
   const [lighting, setLighting] = useState<TerrainLighting>(lightingPresets[0]);
-  const [atlas, setAtlas] = useState<AtlasSettings>(() => originalData.surfaceTextureUrl || originalData.surfaceTextures?.length ? initialAtlas : {...initialAtlas, ramp:"foothills", overlay:0, shade:.59, landform:.62, contours:false});
+  const [atlas, setAtlas] = useState<AtlasSettings>(() => originalData.surfaceTextureUrl || originalData.surfaceTextures?.length ? initialAtlas : { ...initialAtlas, overlay: 0 });
   const [urban, setUrban] = useState<UrbanStyle>(initialUrban);
   const [automaticBuildings, setAutomaticBuildings] = useState<{
     source: TerrainBlockData;
@@ -1561,29 +1464,10 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const spacing = demExtentMeters(data.bounds);
   const demLongEdge = Math.max(displayGrid.elevations.length,displayGrid.elevations[0].length);
   const gridLabel = `${displayGrid.elevations[0].length} × ${displayGrid.elevations.length} · 约 ${Math.round(spacing.width/(displayGrid.elevations[0].length-1))} × ${Math.round(spacing.depth/(displayGrid.elevations.length-1))} 米/格`;
-  const atlasRef = useRef(atlas);
-  const [plateLayer, setPlateLayer] = useState<"composite" | "base" | "shadow" | "water" | "roads" | "buildings">("composite");
-  const [plateSize, setPlateSize] = useState<"2560" | "native">("2560");
-  const [plateBusy, setPlateBusy] = useState(false);
-  const [imageReady, setImageReady] = useState(false);
-  const surfaceContrastRef = useRef(defaultSatelliteTextureContrast);
-  const surfaceSaturationRef = useRef(defaultSatelliteTextureSaturation);
-  const surfaceRenderModeRef = useRef<SurfaceRenderMode>(defaultSurfaceRenderMode);
-  const gridLineColorRef = useRef(defaultGridLineColor);
-  const gridFillColorRef = useRef(defaultGridFillColor);
-  const gridPatchColorRef = useRef(defaultGridPatchColor);
-  const contourLineColorRef = useRef(defaultContourLineColor);
-  const contourLabelScaleRef = useRef(defaultContourLabelScale);
-  const contourBasemapRef = useRef<"hypso" | "map">(defaultContourBasemap);
   const contourMapImageRef = useRef<HTMLImageElement | null>(null);
   const contourMapKeyRef = useRef<string | null>(null);
-  const waterColorRef = useRef(defaultWaterColor);
-  const waterOpacityRef = useRef(defaultWaterOpacity);
-  const facetSizeRef = useRef(defaultFacetSize);
   const [verticalExaggeration, setVerticalExaggeration] = useState(defaultTerrainVerticalExaggeration);
-  const [surfaceContrast, setSurfaceContrast] = useState(defaultSatelliteTextureContrast);
-  const [surfaceSaturation, setSurfaceSaturation] = useState(defaultSatelliteTextureSaturation);
-  const [surfaceRenderMode, setSurfaceRenderMode] = useState<SurfaceRenderMode>(originalData.surfaceTextures?.length || originalData.surfaceTextureUrl ? defaultSurfaceRenderMode : "ramp");
+  const [surfaceRenderMode, setSurfaceRenderMode] = useState<SurfaceRenderMode>("ramp");
   const [gridLineColor, setGridLineColor] = useState(defaultGridLineColor);
   const [gridFillColor, setGridFillColor] = useState(defaultGridFillColor);
   const [gridPatchColor, setGridPatchColor] = useState(defaultGridPatchColor);
@@ -1600,6 +1484,16 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   const [blenderError, setBlenderError] = useState("");
   const [demGrayMode, setDemGrayMode] = useState(false);
   const [view, setView] = useState<"render" | "map">("render");
+  const [inspector, setInspector] = useState<"surface" | "render" | "export">("surface");
+  const [compactSettings, setCompactSettings] = useState(false);
+  const [surfacePanel, setSurfacePanel] = useState<"base" | "water" | "urban" | "roads">("base");
+  const inBasemap = surfacePanel === "base";
+  const showBasemapAdjustments = inBasemap && surfaceRenderMode !== "raw";
+  const [layerPage, setLayerPage] = useState(0);
+  const layersPerPage = 4;
+  const layerPageCount = Math.ceil(data.layers.length / layersPerPage);
+  const currentLayerPage = Math.min(layerPage, Math.max(0, layerPageCount - 1));
+  const firstLayer = currentLayerPage * layersPerPage;
   const flatPreview = useRef<HTMLCanvasElement>(null);
   const flatView = view==="map" && isAtlas(surfaceRenderMode) && !demGrayMode;
   const showUrban = !demGrayMode && (!isAtlas(surfaceRenderMode) || surfaceRenderMode === "raw" || !atlas.soloShade);
@@ -1610,9 +1504,29 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     urbanData?.buildings.length ? `显示 ${visibleUrban?.buildings.length ?? 0} / ${urbanData.buildings.length} 个建筑轮廓或部件${
       auto?.coverage?.partial ? " · 已读取部分城区" : ""}` :
     auto?.coverage?.partial ? "已抽查部分城区，暂无建筑记录。" : "当前范围暂无建筑轮廓记录。";
-  const showOcean = atlas.water.sea && (surfaceRenderMode==="ramp" || surfaceRenderMode==="atlas") && !demGrayMode && !atlas.soloShade;
+  const showOcean = atlas.water.sea && surfaceRenderMode === "ramp" && !demGrayMode && !atlas.soloShade;
   const model = useMemo(()=>showOcean ? meanSeaSurface(data) : data,[data,showOcean]);
   const modelReference = useMemo(()=>showOcean ? meanSeaSurface(originalData) : originalData,[originalData,showOcean]);
+  const contactMode = sectionContactMode(sectionThickness, data.geologyEvidence);
+  const sampledGround = useMemo(() => sampleSectionGround(data.elevations), [data]);
+  const sectionGround = contactMode === "single" ? undefined : sampledGround;
+  const canUseBedrockDepth = contactMode === "inferred" || contactMode === "schematic";
+  const [bedrockResult, setBedrockResult] = useState<{ selection: TerrainBlockData; depths: Array<Array<number | null>> }>();
+  const sectionBedrock = canUseBedrockDepth && bedrockResult?.selection === originalData ? bedrockResult.depths : undefined;
+  useEffect(() => {
+    if (!canUseBedrockDepth) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams(Object.entries(originalData.bounds).map(([key, value]) => [key, String(value)]));
+    fetch(`/api/bedrock-depth?${query}`, { signal: controller.signal })
+      .then(response => response.ok ? response.json() : undefined)
+      .then(result => {
+        if (!controller.signal.aborted && isBedrockDepthGrid(result?.depths)) {
+          setBedrockResult({ selection: originalData, depths: result.depths });
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [canUseBedrockDepth, originalData]);
   const [rockTexturesEnabled, setRockTexturesEnabled] = useState(true);
   const rockTexturesEnabledRef = useRef(true);
   const rockPreviewsRef = useRef<RockPreview[]>([]);
@@ -1636,57 +1550,115 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   ), [data.surfaceAttribution, data.surfaceTextureLabel, data.surfaceTextureUrl, data.surfaceTextures]);
   const [activeSurfaceTextureId, setActiveSurfaceTextureId] = useState(surfaceTextureOptions[0]?.id ?? "");
   const activeSurfaceTexture = surfaceTextureOptions.find((option) => option.id === activeSurfaceTextureId) ?? surfaceTextureOptions[0];
-  const renderSurfaceTextureOption =
-    demGrayMode ? undefined : surfaceRenderMode === "grid" && data.gridBaseTexture
-      ? data.gridBaseTexture
-      : activeSurfaceTexture;
+  const renderSurfaceTextureOption = surfaceRenderMode === "grid" && data.gridBaseTexture
+    ? data.gridBaseTexture
+    : activeSurfaceTexture;
+  const surfaceUrl = renderSurfaceTextureOption?.url;
+  const [surfaceImage, setSurfaceImage] = useState<{ url: string; image: HTMLImageElement | null }>();
+  const currentImage = surfaceImage?.url === surfaceUrl ? surfaceImage : undefined;
+  const sourceTexture = useMemo(() => {
+    if (!currentImage?.image) return null;
+    const texture = new THREE.Texture(currentImage.image);
+    texture.needsUpdate = true;
+    return texture;
+  }, [currentImage]);
+  useEffect(() => () => sourceTexture?.dispose(), [sourceTexture]);
+  const imageReady = sourceTexture !== null;
+  const canAdjustSatellite = surfaceTextureOptions.length > 0;
+  const availableDemPresets = useMemo(() => demPresets.map(preset => ({
+    ...preset,
+    settings: canAdjustSatellite ? preset.settings : { ...preset.settings, overlay: 0 },
+  })), [canAdjustSatellite]);
+  const activeDemPreset = availableDemPresets.find(({ settings }) =>
+    surfaceRenderMode === "ramp" &&
+    Object.entries(settings).every(([key, value]) => atlas[key as keyof AtlasSettings] === value));
+  const usesImagery = !demGrayMode && (surfaceRenderMode !== "ramp" || atlas.overlay > 0);
+  const { esriTileProgress } = data;
+  let surfaceStatus = "";
+  let surfaceWarning = false;
+  if (usesImagery && renderSurfaceTextureOption) {
+    const { id, label } = renderSurfaceTextureOption;
+    if (!currentImage) {
+      surfaceStatus = `正在加载 ${label} 影像…`;
+    } else if (!imageReady) {
+      surfaceStatus = `${label} 影像未能读取，暂用高程底图。`;
+      surfaceWarning = true;
+    } else if (id === "esri" && esriTileProgress) {
+      const missing = esriTileProgress.total - esriTileProgress.loaded;
+      const filled = esriTileProgress.filled;
+      if (filled || missing) {
+        surfaceStatus = [
+          "Esri 本次加载已结束。",
+          filled ? `已用低一级影像补齐 ${filled} 张。` : "",
+          missing ? `还有 ${missing} / ${esriTileProgress.total} 张未能读取，预览中可能有浅色空块。` : "",
+        ].join("");
+        surfaceWarning = missing > 0;
+      }
+    } else if (id === "mapbox" && esriTileProgress?.loaded === 0) {
+      surfaceStatus = "Esri 影像未能读取，已使用 Mapbox 影像。";
+    }
+  } else if (usesImagery && esriTileProgress) {
+    surfaceStatus = "卫星影像未能读取，暂用高程底图。";
+    surfaceWarning = true;
+  }
+
+  // 影像跟随来源。侧壁资料补齐或几何重建时，新场景继续使用同一张源贴图。
+  useEffect(() => {
+    if (!surfaceUrl) return;
+    let cancelled = false;
+    const loader = new THREE.ImageLoader();
+    loader.setCrossOrigin("anonymous");
+    loader.load(surfaceUrl, (image) => {
+      if (!cancelled) setSurfaceImage({ url: surfaceUrl, image });
+    }, undefined, () => {
+      if (!cancelled) setSurfaceImage({ url: surfaceUrl, image: null });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [surfaceUrl]);
+
+  const surfaceSettings = useMemo<SurfaceTextureSettings>(() => ({
+    atlas, contrast: defaultSatelliteTextureContrast, saturation: defaultSatelliteTextureSaturation, renderMode: surfaceRenderMode,
+    gridLineColor, gridFillColor, gridPatchColor, contourLineColor, contourLabelScale, contourBasemap,
+    waterColor, waterOpacity, facetSize, verticalExaggeration,
+  }), [atlas, surfaceRenderMode, gridLineColor, gridFillColor, gridPatchColor,
+    contourLineColor, contourLabelScale, contourBasemap, waterColor, waterOpacity, facetSize, verticalExaggeration]);
+
+  const selectSurfaceMode = (mode: SurfaceRenderMode) => {
+    setDemGrayMode(false);
+    if (!isAtlas(mode)) setView("render");
+    setSurfaceRenderMode(mode);
+    setAtlas(current => current.soloShade ? { ...current, soloShade: false } : current);
+  };
 
   useEffect(() => { needsDraw.current = true; }, [flatView]);
 
   useEffect(()=>{
     const target=flatPreview.current;
     if(!flatView || !target || !isAtlas(surfaceRenderMode)) return;
-    const plate=atlasPlates(data,{ ...atlas, urban },surfaceRenderMode,surfaceSourceTextureRef.current,1200,false,visibleUrban).composite;
+    const plate=atlasPlates(data,{ ...atlas, urban },surfaceRenderMode,sourceTexture,1200,false,visibleUrban).composite;
     target.width=plate.width; target.height=plate.height;
     target.getContext("2d")!.drawImage(plate,0,0);
-  },[flatView,data,atlas,urban,visibleUrban,surfaceRenderMode,imageReady,activeSurfaceTextureId]);
-
-  async function exportFlatPlate() {
-    if (!isAtlas(surfaceRenderMode) || plateBusy || (waitingForBuildings && (plateLayer === "composite" || plateLayer === "buildings"))) return;
-    setPlateBusy(true);
-    setBlenderError("");
-    let high: THREE.Texture | null = null;
-    try {
-      if ((surfaceRenderMode !== "ramp" || atlas.overlay > 0) && activeSurfaceTexture?.provider) {
-        high = await buildExportSurfaceTextureUrl(activeSurfaceTexture, data.bounds, 3000, 3000, 1536, 3072)
-          .then(loadThreeTexture).catch(() => null);
-      }
-      const source = high ?? surfaceSourceTextureRef.current;
-      if (surfaceRenderMode !== "ramp" && !source) throw new Error("影像尚未就绪，可切换到 DEM 色带。");
-      const usesImagery = surfaceRenderMode !== "ramp" || (atlas.overlay > 0 && !!source);
-      const sourceImage = source?.image as HTMLImageElement | undefined;
-      const size = plateSize === "2560" ? 2560 : Math.max(displayGrid.elevations.length,displayGrid.elevations[0].length,
-        usesImagery && sourceImage ? Math.max(sourceImage.width,sourceImage.height) : 0);
-      const plate = atlasPlates(data, { ...atlas, urban }, surfaceRenderMode, source, size,false,visibleUrban)[plateLayer];
-      const blob = await canvasToPngBlob(plate);
-      if (!blob) throw new Error("底图导出失败");
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `GeoStudio-${surfaceRenderMode}-${atlas.ramp}-${plateLayer}.png`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
-    } catch (error) {
-      setBlenderError(error instanceof Error ? error.message : "底图导出失败");
-    } finally { high?.dispose(); setPlateBusy(false); }
-  }
+  },[flatView,data,atlas,urban,visibleUrban,surfaceRenderMode,sourceTexture]);
 
   async function renderInBlender() {
-    if (blenderBusy || waitingForBuildings || !cameraRef.current || !controlsRef.current) return;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (blenderBusy || waitingForBuildings || !camera || !controls) return;
     setBlenderBusy(true);
     setBlenderError("");
     try {
-      const direction = cameraRef.current.position.clone().sub(controlsRef.current.target).normalize();
+      const toBlender = ({ x, y, z }: THREE.Vector3) => [x, -z, y];
+      const direction = camera.position.clone().sub(controls.target).normalize();
+      // Rotate the complete camera frame from Y-up to Z-up, including at nadir.
+      const orientation = camera.quaternion.clone().premultiply(
+        new THREE.Quaternion(Math.SQRT1_2, 0, 0, Math.SQRT1_2),
+      );
+      const previewCamera = {
+        position: toBlender(camera.position), orientation: [orientation.w, orientation.x, orientation.y, orientation.z],
+        verticalFov: camera.getEffectiveFOV(), aspect: camera.aspect,
+      };
       let elevations = model.elevations;
       if (displayGrid !== data) {
         const scale = Math.min(1, (blenderDemMaxSide - 1) / (demLongEdge - 1));
@@ -1706,48 +1678,57 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       }));
       let surface: string | undefined;
       let surfaceSize = "";
-      let image = demGrayMode ? undefined
-        : surfaceMaterialRef.current?.map?.image as HTMLImageElement | HTMLCanvasElement | undefined;
-      if (!demGrayMode && (["photo", "atlas", "raw"].includes(surfaceRenderMode) || (surfaceRenderMode === "ramp" && atlas.overlay > 0)) && activeSurfaceTexture?.provider) {
-        const source = await buildExportSurfaceTextureUrl(activeSurfaceTexture, data.bounds, 3600, 2400, 1536, 2560)
-          .then(loadThreeTexture).catch(() => null);
-        if (source) {
-          const result = renderSurfaceTexture(source, maxAnisotropyRef.current, {
-            atlas, contrast: surfaceContrast, saturation: surfaceSaturation, renderMode: surfaceRenderMode,
-            gridLineColor, gridFillColor, gridPatchColor, contourLineColor, contourLabelScale, contourBasemap,
-            waterColor, waterOpacity, facetSize, verticalExaggeration,
-          }, data);
-          image = result.image as HTMLImageElement | HTMLCanvasElement;
-          if (result !== source) result.dispose();
-          source.dispose();
+      const material = surfaceMaterialRef.current;
+      let image = demGrayMode ? undefined : material?.map?.image as HTMLImageElement | HTMLCanvasElement | undefined;
+      const atlasSurface = !demGrayMode && Boolean(material?.emissiveMap);
+      const surfaceHasImagery = usesImagery && imageReady;
+      let exportSource: THREE.Texture | null = null;
+      let exportTexture: THREE.Texture | null = null;
+      try {
+        if (image && surfaceHasImagery && renderSurfaceTextureOption?.provider) {
+          const url = await buildExportSurfaceTextureUrl(
+            renderSurfaceTextureOption, data.bounds, publicationExportWidth, 0,
+            exportTextureMinSize, exportTextureMaxSize, esriTileProgress,
+          ).catch(() => null);
+          if (url && url !== surfaceUrl) exportSource = await loadThreeTexture(url).catch(() => null);
         }
-      }
-      if (!demGrayMode && surfaceRenderMode === "ramp" && !image) image = atlasPlates(data, atlas, "ramp", surfaceSourceTextureRef.current, 2048).composite;
-      if (image && image.width && image.height) {
-        const canvas = document.createElement("canvas");
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          let ratio = Math.min(1, 2560 / Math.max(image.width, image.height));
-          do {
-            canvas.width = Math.max(1, Math.round(image.width * ratio));
-            canvas.height = Math.max(1, Math.round(image.height * ratio));
-            ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-            surface = canvas.toDataURL("image/jpeg", .92);
-            ratio *= .8;
-          } while (surface.length > 2_400_000);
-          surfaceSize = `Surface raster: ${canvas.width}x${canvas.height}`;
+        if (image && atlasSurface) {
+          const mode = isAtlas(surfaceRenderMode) && sourceTexture ? surfaceRenderMode : "ramp";
+          image = atlasPlates(data, surfaceSettings.atlas, mode, exportSource ?? sourceTexture, exportTextureMaxSize).composite;
+        } else if (image && exportSource) {
+          exportTexture = renderSurfaceTexture(exportSource, maxAnisotropyRef.current, surfaceSettings, data, contourMapImageRef.current);
+          image = exportTexture.image as HTMLImageElement | HTMLCanvasElement;
         }
+        if (image && image.width && image.height) {
+          const canvas = document.createElement("canvas");
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            let ratio = Math.min(1, exportTextureMaxSize / Math.max(image.width, image.height));
+            do {
+              canvas.width = Math.max(1, Math.round(image.width * ratio));
+              canvas.height = Math.max(1, Math.round(image.height * ratio));
+              ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+              surface = canvas.toDataURL("image/png");
+              if (surface.length > 12_000_000) surface = canvas.toDataURL("image/jpeg", .98);
+              ratio *= .85;
+            } while (surface.length > 12_000_000);
+            surfaceSize = `Surface raster: ${canvas.width}x${canvas.height}`;
+          }
+        }
+      } finally {
+        if (exportTexture && exportTexture !== exportSource) exportTexture.dispose();
+        exportSource?.dispose();
       }
       const response = await fetch("/api/blender-render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ elevations, layers: data.layers, rockTexturesEnabled,
           geologyEvidence: data.geologyEvidence,
-          dimensions, urbanMeshes: roadMeshes,
+          dimensions, sectionGround, sectionBedrock, urbanMeshes: roadMeshes,
           buildingMesh: buildingMesh && packBuildingMesh(buildingMesh),
-          view: [direction.x, -direction.z, direction.y], surface, lighting,
-          terrainEdited: Boolean(history?.length), demGrayMode, atlasSurface: isAtlas(surfaceRenderMode) && !demGrayMode,
-          attribution: [surfaceGrids.has(data) ? data.demAttribution?.replace(/ · \d+x\d+, ~.* m grid$/, "") : data.demAttribution, surface && (surfaceRenderMode !== "ramp" || atlas.overlay > 0) ? renderSurfaceTextureOption?.attribution : undefined, surface && surfaceRenderMode === "ramp" ? `DEM ramp: ${atlas.ramp}` : undefined, surfaceSize, isAtlas(surfaceRenderMode) && surfaceRenderMode!=="raw" && (atlas.water.sea || atlas.water.inland) && !atlas.soloShade && data.waterFeatures?.length ? data.waterSource : undefined]
+          view: toBlender(direction), previewCamera, surface, lighting,
+          terrainEdited: Boolean(history?.length), demGrayMode, atlasSurface,
+          attribution: [surfaceGrids.has(data) ? data.demAttribution?.replace(/ · \d+x\d+, ~.* m grid$/, "") : data.demAttribution, surface && surfaceHasImagery ? renderSurfaceTextureOption?.attribution : undefined, surface && (surfaceRenderMode === "ramp" || (!surfaceHasImagery && surfaceRenderMode !== "contour")) ? `DEM ramp: ${atlas.ramp}` : undefined, surfaceSize, isAtlas(surfaceRenderMode) && surfaceRenderMode!=="raw" && (atlas.water.sea || atlas.water.inland) && !atlas.soloShade && data.waterFeatures?.length ? data.waterSource : undefined]
             .filter(Boolean).join(" | "),
         }),
       });
@@ -1759,40 +1740,6 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       setBlenderBusy(false);
     }
   }
-
-  const applySurfaceTextureSettings = useCallback((settings: SurfaceTextureSettings) => {
-    const surfaceMaterial = surfaceMaterialRef.current;
-    const sourceTexture = surfaceSourceTextureRef.current;
-    if (demGrayMode || !surfaceMaterial || (!sourceTexture && !isAtlas(settings.renderMode))) return;
-
-    const previousTexture = enhancedSurfaceTextureRef.current;
-    const nextTexture = !sourceTexture && isAtlas(settings.renderMode)
-      ? new THREE.CanvasTexture(atlasPlates(data, settings.atlas, settings.renderMode, null, 1536).composite)
-      : renderSurfaceTexture(
-      sourceTexture!,
-      maxAnisotropyRef.current,
-      settings,
-      data,
-      contourMapImageRef.current,
-    );
-    if (!sourceTexture || nextTexture === sourceTexture) {
-      configureSurfaceTexture(nextTexture, maxAnisotropyRef.current);
-    }
-
-    enhancedSurfaceTextureRef.current = nextTexture;
-    surfaceMaterial.map = nextTexture;
-    surfaceMaterial.vertexColors = false;
-    const baked = isAtlas(settings.renderMode);
-    surfaceMaterial.emissiveMap = baked ? nextTexture : null;
-    surfaceMaterial.emissive.setRGB(baked ? .65 : 0, baked ? .65 : 0, baked ? .65 : 0);
-    surfaceMaterial.color.setScalar(baked ? .35 : 1);
-    surfaceMaterial.needsUpdate = true;
-    needsDraw.current = true;
-
-    if (previousTexture && previousTexture !== sourceTexture && previousTexture !== nextTexture) {
-      previousTexture.dispose();
-    }
-  }, [data, demGrayMode]);
 
   const updateLighting = (next: TerrainLighting) => {
     lightingRef.current = next;
@@ -1861,36 +1808,23 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     setExportQuality(quality);
 
     try {
-      if (surfaceMaterial && renderSurfaceTextureOption && (surfaceRenderMode !== "ramp" || atlasRef.current.overlay > 0)) {
-        const exportTextureUrl = await buildExportSurfaceTextureUrl(
+      if (surfaceMaterial && renderSurfaceTextureOption && usesImagery && imageReady) {
+        exportSourceTexture = await buildExportSurfaceTextureUrl(
           renderSurfaceTextureOption,
           data.bounds,
           exportWidth,
           exportHeight,
           textureMinSize,
           textureMaxSize,
-        );
-        exportSourceTexture = await loadThreeTexture(exportTextureUrl);
+          esriTileProgress,
+        ).then(loadThreeTexture).catch(() => null);
+      }
+      if (surfaceMaterial && exportSourceTexture) {
         configureSurfaceTexture(exportSourceTexture, maxAnisotropyRef.current);
         exportEnhancedTexture = renderSurfaceTexture(
           exportSourceTexture,
           maxAnisotropyRef.current,
-          {
-            atlas: atlasRef.current,
-            contrast: surfaceContrastRef.current,
-            saturation: surfaceSaturationRef.current,
-            renderMode: surfaceRenderModeRef.current,
-            gridLineColor: gridLineColorRef.current,
-            gridFillColor: gridFillColorRef.current,
-            gridPatchColor: gridPatchColorRef.current,
-            contourLineColor: contourLineColorRef.current,
-            contourLabelScale: contourLabelScaleRef.current,
-            contourBasemap: contourBasemapRef.current,
-            waterColor: waterColorRef.current,
-            waterOpacity: waterOpacityRef.current,
-            facetSize: facetSizeRef.current,
-            verticalExaggeration,
-          },
+          surfaceSettings,
           data,
           contourMapImageRef.current,
         );
@@ -1908,7 +1842,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       controls?.update();
       renderer.render(scene, camera);
 
-      const outputCanvas = composeExportCanvas(renderer.domElement, data, renderSurfaceTextureOption);
+      const outputCanvas = composeExportCanvas(renderer.domElement, data, usesImagery && imageReady ? renderSurfaceTextureOption : undefined);
       const blob = await canvasToPngBlob(outputCanvas);
       if (!blob) return;
       const url = URL.createObjectURL(blob);
@@ -1943,14 +1877,17 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     const scene = new THREE.Scene();
     sceneRef.current = scene;
     const dimensions = getTerrainDimensions(model, verticalExaggeration, modelReference);
+    const sectionVolume = createSectionVolume(dimensions, getSectionThickness(data.layers).fractions, contactMode, sectionGround, sectionBedrock);
+    const sectionSides = sampleSectionSides(model.elevations, sectionVolume);
     const planExtent = Math.max(dimensions.width, dimensions.depth);
-    const blockBottomY = dimensions.sectionTopY - dimensions.layerBoundaries.at(-1)!;
+    const blockBottomY = sectionVolume.bottom;
     const bottomPlateY = blockBottomY + bottomPlateThickness * .5;
     const blockHeight = dimensions.reliefHeight - blockBottomY;
     const blockCenterY = (dimensions.reliefHeight + blockBottomY) * 0.5;
 
 
-    const camera = new THREE.PerspectiveCamera(42, mount.clientWidth / mount.clientHeight, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 100);
+    if (mount.clientWidth && mount.clientHeight) fitPreviewAspect(camera, mount.clientWidth, mount.clientHeight);
     camera.position.set(dimensions.width * 0.75 + 4, Math.max(8, blockHeight * 0.72), dimensions.depth * 0.95 + 4);
     cameraRef.current = camera;
 
@@ -2030,7 +1967,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       const preview = { material, color: layer.color, maps };
       rockPreviews.push(preview);
       applyRockPreview(preview, rockTexturesEnabledRef.current);
-      const side = new THREE.Mesh(buildLayerSideGeometry(model, index, dimensions, rockTextureOffset(match, index)), material);
+      const side = new THREE.Mesh(buildLayerSideGeometry(sectionSides, index, dimensions, rockTextureOffset(match, index)), material);
       side.receiveShadow = true;
       scene.add(side);
     });
@@ -2051,8 +1988,8 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
     const resizeObserver = new ResizeObserver(() => {
       const width = mount.clientWidth;
       const height = mount.clientHeight;
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
+      if (!width || !height) return;
+      fitPreviewAspect(camera, width, height);
       renderer.setSize(width, height);
       needsDraw.current = true;
     });
@@ -2092,12 +2029,8 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
           }
         }
       });
-      const sourceTexture = surfaceSourceTextureRef.current;
-      const enhancedTexture = enhancedSurfaceTextureRef.current;
-      if (enhancedTexture && enhancedTexture !== sourceTexture) enhancedTexture.dispose();
-      sourceTexture?.dispose();
+      enhancedSurfaceTextureRef.current?.dispose();
       surfaceMaterialRef.current = null;
-      surfaceSourceTextureRef.current = null;
       enhancedSurfaceTextureRef.current = null;
       rockMaps.forEach(maps => maps.forEach(texture => texture.dispose()));
       rockPreviewsRef.current = [];
@@ -2110,7 +2043,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       controlsRef.current = null;
       sunLightRef.current = null;
     };
-  }, [applySurfaceTextureSettings, data, originalData, model, modelReference, verticalExaggeration]);
+  }, [contactMode, data, originalData, model, modelReference, sectionBedrock, sectionGround, verticalExaggeration]);
 
   useEffect(() => {
     const scene = sceneRef.current;
@@ -2141,57 +2074,7 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
       });
       needsDraw.current = true;
     };
-  }, [applySurfaceTextureSettings, data, model, modelReference, urban, visibleUrban, showUrban, verticalExaggeration]);
-
-  useEffect(() => {
-    atlasRef.current = atlas;
-    surfaceContrastRef.current = surfaceContrast;
-    surfaceSaturationRef.current = surfaceSaturation;
-    surfaceRenderModeRef.current = surfaceRenderMode;
-    gridLineColorRef.current = gridLineColor;
-    gridFillColorRef.current = gridFillColor;
-    gridPatchColorRef.current = gridPatchColor;
-    contourLineColorRef.current = contourLineColor;
-    contourLabelScaleRef.current = contourLabelScale;
-    contourBasemapRef.current = contourBasemap;
-    waterColorRef.current = waterColor;
-    waterOpacityRef.current = waterOpacity;
-    facetSizeRef.current = facetSize;
-    void contourMapVersion; // 等高线真实地图加载完成后 bump，触发重渲染
-    applySurfaceTextureSettings({
-      atlas, contrast: surfaceContrast,
-      saturation: surfaceSaturation,
-      renderMode: surfaceRenderMode,
-      gridLineColor,
-      gridFillColor,
-      gridPatchColor,
-      contourLineColor,
-      contourLabelScale,
-      contourBasemap,
-      waterColor,
-      waterOpacity,
-      facetSize,
-      verticalExaggeration,
-    });
-  }, [
-    applySurfaceTextureSettings,
-    atlas,
-    model, modelReference,
-    contourBasemap,
-    contourLabelScale,
-    contourLineColor,
-    contourMapVersion,
-    facetSize,
-    gridFillColor,
-    gridLineColor,
-    gridPatchColor,
-    surfaceContrast,
-    surfaceRenderMode,
-    surfaceSaturation,
-    verticalExaggeration,
-    waterColor,
-    waterOpacity,
-  ]);
+  }, [contactMode, data, originalData, model, modelReference, sectionBedrock, sectionGround, urban, visibleUrban, showUrban, verticalExaggeration]);
 
   // 等高线"真实地图"底图：按地块范围拉取 Mapbox outdoors 静态图（基于 OSM，CORS 安全）
   useEffect(() => {
@@ -2219,158 +2102,240 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
   }, [surfaceRenderMode, contourBasemap, data]);
 
   useEffect(() => {
-    const surfaceMaterial = surfaceMaterialRef.current;
-    if (!surfaceMaterial) return;
+    const material = surfaceMaterialRef.current;
+    if (!material) return;
 
-    setImageReady(false);
-    if (!renderSurfaceTextureOption) {
-      if (!demGrayMode && isAtlas(surfaceRenderModeRef.current)) return;
-      const sourceTexture = surfaceSourceTextureRef.current;
-      const enhancedTexture = enhancedSurfaceTextureRef.current;
-      if (enhancedTexture && enhancedTexture !== sourceTexture) enhancedTexture.dispose();
-      sourceTexture?.dispose();
-      surfaceSourceTextureRef.current = null;
-      enhancedSurfaceTextureRef.current = null;
-      surfaceMaterial.map = null;
-      surfaceMaterial.vertexColors = !demGrayMode;
-      surfaceMaterial.color.set(demGrayMode ? "#dedede" : "#ffffff");
-      surfaceMaterial.needsUpdate = true;
-      needsDraw.current = true;
-      return;
+    let texture: THREE.Texture | null = null;
+    if (!demGrayMode) {
+      if (sourceTexture) {
+        texture = renderSurfaceTexture(
+          sourceTexture, maxAnisotropyRef.current, surfaceSettings, data, contourMapImageRef.current,
+        );
+      } else if (surfaceSettings.renderMode === "contour") {
+        const extent = demExtentMeters(data.bounds);
+        const scale = 1536 / Math.max(extent.width, extent.depth);
+        const canvas = atlasCanvas(Math.max(1, Math.round(extent.width * scale)), Math.max(1, Math.round(extent.depth * scale)));
+        drawContourSurface(canvas.getContext("2d")!, data, canvas.width, canvas.height, surfaceSettings, contourMapImageRef.current);
+        texture = new THREE.CanvasTexture(canvas);
+      } else {
+        texture = new THREE.CanvasTexture(atlasPlates(data, surfaceSettings.atlas, "ramp", null, 1536).composite);
+      }
+      if (!sourceTexture || texture === sourceTexture) configureSurfaceTexture(texture, maxAnisotropyRef.current);
     }
 
-    let isCancelled = false;
-    const textureLoader = new THREE.TextureLoader();
-    textureLoader.setCrossOrigin("anonymous");
-    textureLoader.load(
-      renderSurfaceTextureOption.url,
-      (texture) => {
-        if (isCancelled) {
-          texture.dispose();
-          return;
-        }
-
-        setImageReady(true);
-        const previousSourceTexture = surfaceSourceTextureRef.current;
-        const previousEnhancedTexture = enhancedSurfaceTextureRef.current;
-        surfaceSourceTextureRef.current = texture;
-        enhancedSurfaceTextureRef.current = null;
-        configureSurfaceTexture(texture, maxAnisotropyRef.current);
-        applySurfaceTextureSettings({
-          atlas: atlasRef.current,
-            contrast: surfaceContrastRef.current,
-          saturation: surfaceSaturationRef.current,
-          renderMode: surfaceRenderModeRef.current,
-          gridLineColor: gridLineColorRef.current,
-          gridFillColor: gridFillColorRef.current,
-          gridPatchColor: gridPatchColorRef.current,
-          contourLineColor: contourLineColorRef.current,
-          contourLabelScale: contourLabelScaleRef.current,
-          contourBasemap: contourBasemapRef.current,
-          waterColor: waterColorRef.current,
-          waterOpacity: waterOpacityRef.current,
-          facetSize: facetSizeRef.current,
-          verticalExaggeration,
-        });
-
-        if (previousEnhancedTexture && previousEnhancedTexture !== previousSourceTexture) {
-          previousEnhancedTexture.dispose();
-        }
-        previousSourceTexture?.dispose();
-      },
-      undefined,
-      () => {
-        if (isCancelled) return;
-        setImageReady(false);
-        if (surfaceSourceTextureRef.current) surfaceSourceTextureRef.current.dispose();
-        surfaceSourceTextureRef.current = null;
-        if (isAtlas(surfaceRenderModeRef.current)) { setSurfaceRenderMode("ramp"); return; }
-        surfaceMaterial.map = null;
-        surfaceMaterial.vertexColors = true;
-        surfaceMaterial.needsUpdate = true;
-        needsDraw.current = true;
-      },
-    );
-
-    return () => {
-      isCancelled = true;
-    };
-  }, [applySurfaceTextureSettings, demGrayMode, renderSurfaceTextureOption, model, modelReference, verticalExaggeration]);
+    const previous = enhancedSurfaceTextureRef.current;
+    enhancedSurfaceTextureRef.current = texture === sourceTexture ? null : texture;
+    const baked = !!texture && (isAtlas(surfaceSettings.renderMode) || (!sourceTexture && surfaceSettings.renderMode !== "contour"));
+    material.map = texture;
+    material.vertexColors = false;
+    material.emissiveMap = baked ? texture : null;
+    material.emissive.setScalar(baked ? .65 : 0);
+    material.color.set(demGrayMode ? "#dedede" : "#ffffff");
+    if (baked) material.color.setScalar(.35);
+    material.needsUpdate = true;
+    needsDraw.current = true;
+    if (previous && previous !== texture) previous.dispose();
+  }, [contactMode, contourMapVersion, data, demGrayMode, model, modelReference, originalData,
+    sectionBedrock, sectionGround, sourceTexture, surfaceSettings, verticalExaggeration]);
 
 
 
   return (
     <div className={styles.terrainViewer}>
-      <div ref={mountRef} className={styles.threeCanvas} aria-hidden={flatView} />
-      {flatView && <div className={styles.flatAtlas}><canvas ref={flatPreview} aria-label="二维正射底图预览"/></div>}
-      {renderSurfaceTextureOption?.attribution && (
-        <div className={styles.surfaceAttribution}>{renderSurfaceTextureOption.attribution}</div>
-      )}
-      {(
-        <div className={styles.surfaceTextureControl}>
-          <span>地表制图</span>
-          <div className={styles.surfaceTextureModes} role="group" aria-label="地图表现">
-            <button type="button" aria-pressed={!flatView} className={!flatView?styles.activeSurfaceTextureMode:""} onClick={()=>setView("render")}>三维渲染</button>
-            <button type="button" aria-pressed={flatView} className={flatView?styles.activeSurfaceTextureMode:""} onClick={()=>{setDemGrayMode(false);if(!isAtlas(surfaceRenderMode))setSurfaceRenderMode("ramp");setView("map");}}>二维地图</button>
+      <div className={styles.terrainWorkspace} data-settings-open={compactSettings}>
+        <div className={styles.terrainPreview}>
+          <div className={styles.previewToolbar}>
+            <div className={styles.surfaceTextureModes} role="group" aria-label="地图表现">
+              <button type="button" aria-pressed={!flatView} className={!flatView ? styles.activeSurfaceTextureMode : ""} onClick={() => setView("render")}>三维渲染</button>
+              <button type="button" aria-pressed={flatView} className={flatView ? styles.activeSurfaceTextureMode : ""} onClick={() => {
+                setDemGrayMode(false);
+                if (!isAtlas(surfaceRenderMode)) setSurfaceRenderMode("ramp");
+                setView("map");
+                setInspector("surface");
+                setSurfacePanel("base");
+              }}>二维地图</button>
+            </div>
+            {!flatView && <span className={styles.sectionStatus}>{{
+              inferred: "推测剖面",
+              schematic: "示意剖面",
+              column: "区域层序 · 界面示意",
+              single: "单层示意",
+            }[contactMode]}</span>}
+            <button className={styles.compactToggle} type="button" onClick={() => setCompactSettings(true)}>地块设置</button>
           </div>
-          <div className={styles.surfaceTextureModes} role="group" aria-label="顶面贴图来源">
+          <div className={styles.surfaceNotice} role="status" data-warning={surfaceWarning}>{surfaceStatus}</div>
+          <section className={styles.terrainLegend} aria-label="岩层与贴图" hidden={flatView}>
+            <div className={styles.legendHeader}>
+          <h4>岩层与贴图</h4>
+          {layerPageCount > 1 && <div className={styles.legendPagination} role="group" aria-label="岩层列表翻页">
+            <button type="button" disabled={currentLayerPage === 0} onClick={() => setLayerPage(currentLayerPage - 1)}>上一组</button>
+            <span aria-live="polite">{firstLayer + 1}–{Math.min(firstLayer + layersPerPage, data.layers.length)} / {data.layers.length} 层</span>
+            <button type="button" disabled={currentLayerPage + 1 === layerPageCount} onClick={() => setLayerPage(currentLayerPage + 1)}>下一组</button>
+          </div>}
+            </div>
+          <ol className={styles.rockLegendList} start={firstLayer + 1}>
+          {data.layers.slice(firstLayer, firstLayer + layersPerPage).map((layer, offset) => {
+            const index = firstLayer + offset;
+            const { id: rock, match } = rockMaterialForLayer(layer);
+            return (
+              <li className={styles.rockLegendRow} key={`${index}-${layer.name}`}>
+                <i aria-hidden="true" style={{
+                  backgroundColor: layer.color,
+                  backgroundImage: rockTexturesEnabled ? `url(${rockMapUrl(rock, "BaseColor")})` : undefined,
+                }} />
+                <div>
+                  <strong>{index + 1}. {layer.name}</strong>
+                  {layer.lithology && layer.lithology !== layer.name && <span>岩性 {layer.lithology}</span>}
+                  {sectionThickness.hasColumn && <span>{formatLayerThickness(layer.macrostratThickness, sectionThickness.values[index])}</span>}
+                  {layer.rockBasis && <span>{{
+                    surface: "地表地质图",
+                    inferred: "推测",
+                    name: "由地层名称识别",
+                    schematic: "示意",
+                  }[layer.rockBasis]}</span>}
+                  <a href={rockMaterialSource(rock)} target="_blank" rel="noreferrer">
+                    {match === "specific" ? `${rockMaterials[rock].label}标本实拍贴图`
+                      : match === "representative" ? `代表贴图 · ${rockMaterials[rock].label}`
+                        : match === "unmatched" ? "暂无对应材质 · 通用岩面"
+                        : "岩性未确定 · 通用岩面"}
+                  </a>
+                </div>
+              </li>
+            );
+          })}
+          </ol>
+          <details className={styles.legendEvidence}>
+            <summary>资料与依据</summary>
+            <div className={styles.legendSources}>
+          {data.demAttribution && <span>{data.demAttribution}</span>}
+          <span>{sectionBedrock ? <>
+            <a href={bedrockDepthSourceUrl} target="_blank" rel="noreferrer">浅层 · 250 米基岩埋深预测</a>
+            {" · 缺测处及深层为示意"}
+          </> : {
+            inferred: "覆盖层厚度及地下界面参考地形示意",
+            schematic: "覆盖层厚度及地下界面参考地形示意 · 地下资料缺失",
+            column: "区域地层柱提供层序和可用厚度 · 界面起伏参考地形示意",
+            single: "当前地块仅显示一个岩层",
+          }[contactMode]}</span>
+          {data.geologyEvidence ? (
+            <div className={styles.geologyEvidence}>
+              {data.geologyEvidence === "column" ? `区域地层柱 · ${data.geologyLocation?.nearby ? "选区内邻近点" : "选区中心点"}`
+                : data.geologyEvidence === "regional" ? "区域公开资料 · 四层示意 · 层序和厚度未实测"
+                  : data.geologyEvidence === "surface" ? `地表地质图${data.surfaceLithology ? ` · ${data.surfaceLithology}` : ""} · 地下按四层推测`
+                    : `缺少可用地质记录 · ${data.layers.length} 层示意`}
+              {" · "}{data.geologyEvidence === "regional"
+                ? <>
+                    <a href={taishanRegionalSource.url} target="_blank" rel="noreferrer">{taishanRegionalSource.label}</a>
+                    {" · "}<a href={taishanRegionalSource.rockBodiesUrl} target="_blank" rel="noreferrer">泰山岩体资料</a>
+                  </>
+                : <a href={data.geologyEvidence === "surface" ? surfaceGeologyUrl : columnUrl} target="_blank" rel="noreferrer">
+                    查看 Macrostrat 原始查询
+                  </a>}
+              {" · "}<a href="https://ndcp.cgsi.cn/SWZX/front/platform" target="_blank" rel="noreferrer">查中国钻孔资料</a>
+            </div>
+          ) : null}
+          <span>{sectionThickness.sourced > 0
+            ? `层厚比例参考区域地层柱（Macrostrat） · ${sectionThickness.sourced}/${data.layers.length} 层有厚度数据${sectionThickness.sourced < data.layers.length ? " · 缺测层按已知厚度中位数占位" : ""}`
+            : sectionThickness.hasColumn
+              ? "地层名称来自 Macrostrat · 厚度未知 · 基准层厚等比例示意"
+              : sectionBedrock ? "浅层埋深为模型预测，深层厚度为示意" : "切面厚度为示意"}</span>
+          {activeSurfaceTexture && (
+            <span>
+              <i className={styles.satelliteSwatch} />
+              地表卫星贴图 · {activeSurfaceTexture.label}
+            </span>
+          )}
+            </div>
+          </details>
+          </section>
+          <div className={styles.terrainStage}>
+            <div ref={mountRef} className={styles.threeCanvas} aria-hidden={flatView} />
+            {flatView && <div className={styles.flatAtlas}><canvas ref={flatPreview} aria-label="二维正射底图预览" /></div>}
+          </div>
+          {usesImagery && imageReady && renderSurfaceTextureOption?.attribution && (
+            <div className={styles.surfaceAttribution}>{renderSurfaceTextureOption.attribution}</div>
+          )}
+        </div>
+        <aside className={styles.terrainInspector} aria-label="地块设置">
+          <button className={styles.compactToggle} type="button" onClick={() => setCompactSettings(false)}>返回地块预览</button>
+          <div className={styles.inspectorNav} role="group" aria-label="地块设置类别">
+            <button type="button" aria-pressed={inspector === "surface"} onClick={() => setInspector("surface")}>地表制图</button>
+            <button type="button" aria-pressed={inspector === "render"} disabled={flatView} onClick={() => setInspector("render")}>渲染</button>
+            <button type="button" aria-pressed={inspector === "export"} disabled={flatView} onClick={() => setInspector("export")}>出图</button>
+          </div>
+          <section className={`${styles.inspectorPanel} ${styles.surfaceTextureControl}${inBasemap ? ` ${styles.basemapSettings}` : ""}`}
+            aria-label="地表制图" hidden={inspector !== "surface"}>
+          <div className={styles.settingsNav} role="group" aria-label="地表制图分组">
+            {([
+              { id: "base", label: "底图", available: true },
+              { id: "water", label: "水系与海洋", available: isAtlas(surfaceRenderMode) && surfaceRenderMode !== "raw" },
+              { id: "urban", label: "建筑", available: canReadBuildings },
+              { id: "roads", label: "路网", available: canReadBuildings && !!urbanData?.roads.length },
+            ] as const).filter(({ available }) => available).map(({ id, label }) => (
+              <button key={id} type="button" aria-pressed={surfacePanel === id} onClick={() => setSurfacePanel(id)}>{label}</button>
+            ))}
+          </div>
+          {inBasemap && <>
+          {surfaceTextureOptions.length > 0 && <>
+          <h3 className={styles.basemapHeading}>底图来源</h3>
+          <div className={styles.surfaceTextureModes} role="group" aria-label="底图来源">
             {surfaceTextureOptions.map((option) => (
               <button
                 key={option.id}
-                className={
-                  option.id === activeSurfaceTexture?.id && surfaceRenderMode !== "contour"
-                    ? styles.activeSurfaceTextureMode
-                    : ""
-                }
+                className={option.id === activeSurfaceTexture?.id ? styles.activeSurfaceTextureMode : ""}
                 type="button"
+                aria-pressed={option.id === activeSurfaceTexture?.id}
                 onClick={() => {
                   setActiveSurfaceTextureId(option.id);
-                  // 从等高线切回影像来源时，恢复成卫星渲染
-                  if (surfaceRenderModeRef.current === "contour") setSurfaceRenderMode("photo");
+                  setDemGrayMode(false);
                 }}
               >
                 {option.label}
               </button>
             ))}
-            <button
-              className={surfaceRenderMode === "contour" ? styles.activeSurfaceTextureMode : ""}
-              type="button"
-              onClick={() => setSurfaceRenderMode("contour")}
-            >
-              等高线
-            </button>
           </div>
-          {surfaceRenderMode !== "contour" && (
-            <div className={styles.surfaceRenderModes} role="group" aria-label="顶面贴图样式">
-              {[
-                { value: "atlas", label: "制图卫星" },
-                { value: "raw", label: "原始卫星" },
-                { value: "ramp", label: "DEM 色带" },
-                { value: "photo", label: "手动调色" },
-                { value: "grid", label: "网格" },
-                { value: "hybrid", label: "混合" },
-              ].map((option) => (
-                <button
-                  key={option.value}
-                  className={surfaceRenderMode === option.value ? styles.activeSurfaceRenderMode : ""}
-                  type="button"
-                  disabled={option.value !== "ramp" && !surfaceTextureOptions.length}
-                  onClick={() => {
-                    setSurfaceRenderMode(option.value as SurfaceRenderMode);
-                    if (option.value === "ramp" || option.value === "atlas") {
-                      setAtlas(current=>({...current, overlay:option.value==="atlas" ? .48 : 0, blend:option.value==="atlas" ? "color" : "soft-light",soloShade:false}));
-                    }
-                  }}
-                >
-                  {option.label}
-                </button>
-              ))}
+          </>}
+            <h3 className={styles.basemapHeading}>卫星调色</h3>
+            <div className={styles.settingsNav}>
+              <button type="button" disabled={!canAdjustSatellite}
+                onClick={() => setAtlas(current => ({ ...current, ...cartographicSatellite }))}>套用制图卫星</button>
+              <button type="button" disabled={!canAdjustSatellite}
+                onClick={() => setAtlas(current => ({ ...current, ...originalSatellite }))}>恢复原始色彩</button>
             </div>
-          )}
-          {canReadBuildings && <div>
-            <details className={styles.urbanControls}>
-              <summary>路网与建筑</summary>
-              {!!urbanData?.roads.length && <fieldset className={styles.hydroControls}>
+            <label>对比度 {Math.round(atlas.satelliteContrast * 100)}%
+              <input type="range" aria-label="卫星影像对比度" min=".8" max="1.8" step=".05" value={atlas.satelliteContrast}
+                disabled={!canAdjustSatellite}
+                onChange={event => setAtlas(current => ({ ...current, satelliteContrast: Number(event.target.value) }))} />
+            </label>
+            <label>饱和度 {Math.round(atlas.satelliteSaturation * 100)}%
+              <input type="range" aria-label="卫星影像饱和度" min="0" max="2" step=".05" value={atlas.satelliteSaturation}
+                disabled={!canAdjustSatellite}
+                onChange={event => setAtlas(current => ({ ...current, satelliteSaturation: Number(event.target.value) }))} />
+            </label>
+            {([["lift", "暗部提亮"], ["detail", "影像纹理"]] as const).map(([key, label]) => (
+              <label key={key}>{label} {Math.round(atlas[key] * 100)}%
+                <input type="range" aria-label={label} min="0" max="1" step=".05" value={atlas[key]}
+                  disabled={!canAdjustSatellite} onChange={event => setAtlas(current => ({ ...current, [key]: Number(event.target.value) }))} />
+              </label>
+            ))}
+            {canAdjustSatellite && surfaceRenderMode === "ramp" && atlas.overlay === 0 && <small>当前卫星叠加为 0%，调色会在叠加卫星纹理时显示。</small>}
+          <h3 className={styles.basemapHeading}>地形效果</h3>
+          <div className={`${styles.surfaceRenderModes} ${styles.terrainEffectModes}`} role="group" aria-label="地形效果">
+            {terrainEffects.map(({ mode, label, requiresImage }) => {
+              const active = !demGrayMode && surfaceRenderMode === mode;
+              return <button key={mode} type="button" aria-pressed={active}
+                className={active ? styles.activeSurfaceRenderMode : ""}
+                disabled={requiresImage && !surfaceTextureOptions.length}
+                onClick={() => selectSurfaceMode(active ? (surfaceTextureOptions.length ? "raw" : "ramp") : mode)}>
+                {label}
+              </button>;
+            })}
+          </div>
+          {demGrayMode ? <small className={styles.buildingStatus} role="status">当前为灰模，选择底图可退出灰模。</small>
+            : <small className={styles.surfaceInspectorNotice} role="status">{surfaceStatus}</small>}
+          </>}
+          {surfacePanel === "roads" && !!urbanData?.roads.length && (
+              <fieldset className={styles.hydroControls}>
                 <legend>路网</legend>
                 <label><input type="checkbox" checked={urban.roads} onChange={e => setUrban({...urban, roads:e.target.checked})}/>显示路网</label>
                 {urbanData.roads.some(road => road.rank === 2) && <label><input type="checkbox" checked={urban.localRoads}
@@ -2380,7 +2345,9 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
                     disabled={!urban.roads} onChange={e => setUrban({...urban, roadStrength:Number(e.target.value)})}/>
                 </label>
                 <small>桥面标高为示意</small>
-              </fieldset>}
+              </fieldset>
+          )}
+          {surfacePanel === "urban" && canReadBuildings && <div className={styles.urbanControls}>
               <fieldset className={styles.hydroControls}>
                 <legend>建筑</legend>
                 <label><input type="checkbox" checked={urban.buildings} onChange={e => {
@@ -2404,50 +2371,62 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
                     onChange={e => setUrban({...urban, buildingColor:e.target.value})}/>
                 </label>
               </fieldset>
-            </details>
             <small className={styles.buildingStatus} role="status">{buildingStatus}</small>
           </div>}
+          {inBasemap && surfaceRenderMode === "ramp" && !demGrayMode && <>
+            <h3 className={styles.basemapHeading}>设色</h3>
+            <label>自定义预设
+              <select value={activeDemPreset?.id ?? ""} onChange={event => {
+                const preset = availableDemPresets.find(({ id }) => id === event.target.value);
+                if (!preset) return;
+                setAtlas(current => ({ ...current, ...preset.settings }));
+              }}>
+                <option value="" disabled>选择 DEM 预设</option>
+                {availableDemPresets.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+          </>}
           {isAtlas(surfaceRenderMode) && (
             <>
               {surfaceRenderMode !== "raw" && (
                 <>
-                  <fieldset className={styles.hydroControls}><legend>水系与海洋</legend>
+                  {surfacePanel === "water" && <fieldset className={styles.hydroControls}><legend>水系与海洋</legend>
                     <div><label><input type="checkbox" checked={atlas.water.inland} onChange={e=>setAtlas({...atlas,water:{...atlas.water,inland:e.target.checked}})}/>河流与湖泊</label>
                     <label><input type="checkbox" checked={atlas.water.sea} onChange={e=>setAtlas({...atlas,water:{...atlas.water,sea:e.target.checked}})}/>海洋</label></div>
-                    <label>水域配色<select value={atlas.water.palette} onChange={e=>setAtlas({...atlas,water:{...atlas.water,palette:e.target.value as keyof typeof hydroPalettes}})}>
-                      {Object.entries(hydroPalettes).map(([id,p])=><option key={id} value={id}>{p.name}</option>)}</select></label>
+                    <label>水域配色<select value={atlas.water.palette} onChange={event => {
+                      const palette = event.target.value as WaterStyle["palette"];
+                      setAtlas(current => ({ ...current, water: { ...current.water, palette,
+                        customColors: palette === "custom" ? current.water.customColors ?? waterColors(current.water) : current.water.customColors } }));
+                    }}>
+                      {Object.entries(hydroPalettes).map(([id, p]) => <option key={id} value={id}>{p.name}</option>)}
+                      <option value="custom">自定义颜色</option>
+                    </select></label>
+                    {atlas.water.palette === "custom" && <div className={styles.waterColors}>
+                      {([["sea", "海面"], ["shore", "近岸"], ["lake", "湖泊"], ["river", "河流"], ["stream", "溪流"]] as const).map(([key, label]) =>
+                        <label key={key}>{label}<input type="color" value={waterColors(atlas.water)[key]} onChange={event => {
+                          const color = event.target.value;
+                          setAtlas(current => ({ ...current, water: { ...current.water, customColors: { ...waterColors(current.water), [key]: color } } }));
+                        }} /></label>)}
+                    </div>}
                     <small>{data.waterSource ?? "此选区未载入水域资料"}{data.waterSource && data.waterFeatures?.length===0 && !data.waterSource.includes("未取得") ? " · 本比例尺无水域要素" : ""}</small>
-                  </fieldset>
-                  <div className={styles.surfaceRenderModes} role="group" aria-label="地表叠加配方">
-                    <button type="button" disabled={!imageReady} onClick={()=>{setSurfaceRenderMode("atlas");setAtlas({...atlas,ramp:"yaan",blend:"color",overlay:.62,shade:.4,azimuth:315,altitude:38,soloShade:false});}}>卫星保纹</button>
-                    <button type="button" onClick={()=>{setSurfaceRenderMode("ramp");setAtlas({...atlas,ramp:"changbai",blend:"luminosity",overlay:imageReady ? .46 : 0,shade:.54,azimuth:315,altitude:40,soloShade:false});}}>林地晕渲</button>
-                    <button type="button" onClick={()=>{setSurfaceRenderMode("ramp");setAtlas({...atlas,ramp:"pamir",blend:"soft-light",overlay:imageReady ? .55 : 0,shade:.63,azimuth:300,altitude:34,soloShade:false});}}>裸岩晕渲</button>
-                  </div>
-                  <button type="button" onClick={()=>{setSurfaceRenderMode("ramp");setAtlas({...atlas,overlay:0,shade:.59,landform:.62,contours:true,soloShade:false,azimuth:315,altitude:40});}}>纯 DEM 精绘</button>
-                  <label>山地色带
-                    <select aria-label="山地色带" value={atlas.ramp} onChange={e => setAtlas({...atlas, ramp: e.target.value as Ramp})}>
-                      {Object.entries(mountainRamps).map(([id, ramp]) => <option key={id} value={id}>{ramp.name}</option>)}
-                    </select>
-                  </label>
-                  <details><summary>浏览全部 {Object.keys(mountainRamps).length} 条色带</summary>
-                    <div className={styles.atlasRamps}>{Object.entries(mountainRamps).map(([id,ramp]) =>
-                      <button key={id} type="button" aria-pressed={atlas.ramp===id} onClick={()=>setAtlas({...atlas,ramp:id as Ramp})}>
-                        <i style={{background:rampGradient(id as Ramp)}}/>{ramp.name}
-                      </button>)}</div>
-                  </details>
-                  <div style={{height: 9, background:rampGradient(atlas.ramp)}} />
+                  </fieldset>}
+                  {inBasemap && <>
+                  <MountainRampPicker selected={atlas.ramp} custom={atlas.customRamp}
+                    onSelect={ramp => setAtlas(current => ({ ...current, ramp }))}
+                    onEdit={(customRamp, expectedDraft) => setAtlas(current =>
+                      expectedDraft && (current.ramp !== "custom" || current.customRamp !== expectedDraft)
+                        ? current : { ...current, ramp: "custom", customRamp })} />
                   <span>{Math.round(atlas.fixedRange?.[0] ?? displayGrid.minElevation)} m — {Math.round(atlas.fixedRange?.[1] ?? displayGrid.maxElevation)} m</span>
                   <label><span><input type="checkbox" checked={!!atlas.fixedRange} onChange={e => setAtlas({...atlas, fixedRange:e.target.checked ? [displayGrid.minElevation,displayGrid.maxElevation] : undefined})}/> 锁定当前高程范围</span></label>
                   {!imageReady && surfaceRenderMode !== "ramp" && <small>影像未就绪，暂用 DEM 设色</small>}
+                  </>}
                 </>
               )}
-              {surfaceRenderMode !== "raw" && <>
+              {showBasemapAdjustments && <>
                 <label><span><input type="checkbox" checked={atlas.contours} onChange={e=>setAtlas({...atlas,contours:e.target.checked})}/> 叠加细等高线</span></label>
                 <small>高程采样 {gridLabel}　{data === originalData ? rasterStatus : "已编辑网格"}</small>
-                {surfaceRenderMode === "ramp" && (!imageReady || atlas.overlay === 0) && plateSize === "2560" && demLongEdge < 1280 &&
-                  <small>排版图每格约占 {(2560/demLongEdge).toFixed(1)} 像素。可选“按当前源图层采样”查看原尺寸。</small>}
                 {surfaceTextureOptions.length > 0 && <>
-                  <label>{surfaceRenderMode === "ramp" ? "叠加卫星纹理" : "叠加高程色带"} {Math.round(atlas.overlay*100)}%
+                  <label>叠加卫星纹理 {Math.round(atlas.overlay*100)}%
                     <input aria-label="叠加不透明度" type="range" min="0" max="1" step="0.05" value={atlas.overlay}
                       disabled={!imageReady} onChange={e=>setAtlas({...atlas,overlay:Number(e.target.value)})}/>
                   </label>
@@ -2455,57 +2434,23 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
                     <option value="source-over">正常</option><option value="multiply">正片叠底</option><option value="soft-light">柔光</option><option value="color">颜色（保留底层明暗）</option><option value="luminosity">明度（保留底层色相）</option>
                   </select></label>
                 </>}
+              </>}
+              {showBasemapAdjustments && <>
+                <h3 className={styles.basemapHeading}>山影</h3>
                 <label><span><input type="checkbox" checked={atlas.soloShade} onChange={e=>setAtlas({...atlas,soloShade:e.target.checked})}/> 单看山体阴影</span></label>
                 <label>光源方位 {atlas.azimuth}°（北为 0°）<input aria-label="光源方位" type="range" min="0" max="360" step="5" value={atlas.azimuth} onChange={e=>setAtlas({...atlas,azimuth:Number(e.target.value)})}/></label>
                 <label>太阳高度 {atlas.altitude}°<input aria-label="太阳高度" type="range" min="10" max="85" value={atlas.altitude} onChange={e=>setAtlas({...atlas,altitude:Number(e.target.value)})}/></label>
               </>}
-              {surfaceRenderMode !== "raw" && ([
-                ...(surfaceRenderMode === "atlas" ? [["lift","暗部提亮"],["detail","影像纹理"]] as const : []),
+              {showBasemapAdjustments && ([
                 ["shade","山影强度"] as const,
                 ["landform","脊谷明暗"] as const,
               ]).map(([key,label]) => <label key={key}>{label} {Math.round(atlas[key]*100)}%
                 <input aria-label={label} type="range" min="0" max="1" step="0.05" value={atlas[key]}
                   onChange={e=>setAtlas({...atlas,[key]:Number(e.target.value)})}/>
               </label>)}
-              <label>正射导出尺寸<select value={plateSize} onChange={e=>setPlateSize(e.target.value as typeof plateSize)}><option value="2560">排版长边 2560 px</option><option value="native">按当前源图层采样</option></select></label>
-              <label>正射 PNG 图层
-                <select value={plateLayer} onChange={e=>setPlateLayer(e.target.value as typeof plateLayer)}>
-                  <option value="composite">合成底图</option><option value="base">地表颜色</option><option value="shadow">透明山影</option>{surfaceRenderMode!=="raw" && <option value="water">透明水系与海洋</option>}
-                  {!!urbanData?.roads.length && <option value="roads">透明路网</option>}
-                  {!!urbanData?.buildings.length && <option value="buildings">透明建筑轮廓</option>}
-                </select>
-              </label>
-              <button type="button" onClick={exportFlatPlate} disabled={plateBusy || (surfaceRenderMode !== "ramp" && !imageReady) ||
-                (waitingForBuildings && (plateLayer === "composite" || plateLayer === "buildings"))}>{plateBusy ? "导出中…" : "导出正射图层"}</button>
             </>
           )}
-          {!isAtlas(surfaceRenderMode) && <>
-          <label>
-            <span>对比度 {surfaceContrast.toFixed(2)}x</span>
-            <input
-              aria-label="卫星贴图对比度"
-              type="range"
-              min="0.8"
-              max="1.8"
-              step="0.05"
-              value={surfaceContrast}
-              onChange={(event) => setSurfaceContrast(Number(event.target.value))}
-            />
-          </label>
-          <label>
-            <span>饱和度 {surfaceSaturation.toFixed(2)}x</span>
-            <input
-              aria-label="卫星贴图饱和度"
-              type="range"
-              min="0.6"
-              max="2.2"
-              step="0.05"
-              value={surfaceSaturation}
-              onChange={(event) => setSurfaceSaturation(Number(event.target.value))}
-            />
-          </label>
-          </>}
-          {surfaceRenderMode !== "photo" && !isAtlas(surfaceRenderMode) && (
+          {inBasemap && !isAtlas(surfaceRenderMode) && (
             <div className={styles.surfaceColorControls}>
               {surfaceRenderMode === "contour" ? (
                 <>
@@ -2619,20 +2564,19 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
               )}
             </div>
           )}
-        </div>
-      )}
-      <div className={styles.renderSidebar} style={flatView?{display:"none"}:undefined}>
+          </section>
+          <section className={styles.inspectorPanel} aria-label="出图" hidden={flatView || inspector !== "export"}>
       <div className={styles.demControl}>
-        <span>DEM 强化 {verticalExaggeration.toFixed(1)}x</span>
-        <input
-          aria-label="DEM 强化"
-          type="range"
-          min="0.8"
-          max="4"
-          step="0.1"
-          value={verticalExaggeration}
-          onChange={(event) => setVerticalExaggeration(Number(event.target.value))}
-        />
+          <button className={styles.exportRenderBtn} type="button" aria-label="岩层贴图" aria-pressed={rockTexturesEnabled}
+            onClick={() => {
+              const enabled = !rockTexturesEnabled;
+              rockTexturesEnabledRef.current = enabled;
+              setRockTexturesEnabled(enabled);
+              rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
+              needsDraw.current = true;
+            }}>
+            岩层贴图 · {rockTexturesEnabled ? "开" : "关"}
+          </button>
         <div className={styles.exportRenderGroup}>
           <button className={styles.exportRenderBtn} type="button" onClick={() => exportImage("publication")} disabled={exportQuality !== null}>
             <Download size={15} />
@@ -2643,34 +2587,26 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
             <span>{exportQuality === "normal" ? "导出中..." : "普通级"}</span>
           </button>
         </div>
-        <button className={styles.exportRenderBtn} type="button" aria-label="岩石贴图" aria-pressed={rockTexturesEnabled}
-          onClick={() => {
-            const enabled = !rockTexturesEnabled;
-            rockTexturesEnabledRef.current = enabled;
-            setRockTexturesEnabled(enabled);
-            rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
-            needsDraw.current = true;
-          }}>
-          岩石贴图 · {rockTexturesEnabled ? "开" : "关"}
-        </button>
         <button className={styles.exportRenderBtn} type="button" aria-pressed={demGrayMode}
           disabled={exportQuality !== null} onClick={() => setDemGrayMode(!demGrayMode)}>
           {demGrayMode ? "灰模 · 开" : "灰模 · 关"}
         </button>
-        <button className={styles.exportRenderBtn} type="button" disabled={blenderBusy || waitingForBuildings} onClick={renderInBlender}>
+        {staticSite ? <span>Blender 出图请使用本机 GeoStudio</span> : <button className={styles.exportRenderBtn} type="button" disabled={blenderBusy || waitingForBuildings} onClick={renderInBlender}>
           {blenderBusy ? "Blender 渲染中…" : waitingForBuildings ? "正在读取建筑…" : "Blender 出图"}
-        </button>
+        </button>}
         {blenderResult?.block === data && blenderResult.demGrayMode === demGrayMode && blenderResult.urban === urban && blenderResult.urbanData === urbanData && <div>
           <span>渲染网格 {blenderResult.meshLabel} · </span>
-          {blenderResult.rockTexturesEnabled ? "已渲染：岩石贴图开 · " : "已渲染：纯色切面 · "}
+          {blenderResult.rockTexturesEnabled ? "已渲染：岩层贴图开 · " : "已渲染：纯色切面 · "}
           <a href={blenderResult.url} target="_blank" rel="noreferrer">查看成图</a>
           {" · "}<a href={blenderResult.url} download="GeoStudio-terrain.png">保存 PNG</a>
         </div>}
         {blenderError && <span role="alert">{blenderError}</span>}
       </div>
+          </section>
+          <section className={`${styles.inspectorPanel} ${styles.renderSettings}`} aria-label="渲染" hidden={flatView || inspector !== "render"}>
       <div className={styles.renderControls}>
-        <details>
-          <summary>相机</summary>
+        <div>
+          <h3 className={styles.basemapHeading}>相机</h3>
           <div className={styles.renderPresets}>
             {cameraPresets.map(preset => (
               <button key={preset.label} type="button"
@@ -2686,9 +2622,9 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
             <input type="range" min="4" max="90" value={viewAngles.altitude}
               onChange={event => updateCamera(viewAngles.azimuth, Number(event.target.value))} />
           </label>
-        </details>
-        <details>
-          <summary>灯光</summary>
+        </div>
+        <div>
+          <h3 className={styles.basemapHeading}>灯光</h3>
           <div className={styles.renderPresets}>
             {lightingPresets.map(({ label, ...preset }) => (
               <button key={label} type="button"
@@ -2702,7 +2638,20 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
                 onChange={event => updateLighting({ ...lighting, [key]: Number(event.target.value) })} />
             </label>
           ))}
-        </details>
+        </div>
+        <div>
+          <h3 className={styles.basemapHeading}>DEM</h3>
+          <label>DEM 强化 {verticalExaggeration.toFixed(1)}x
+            <input
+              aria-label="DEM 强化"
+              type="range"
+              min="0.8"
+              max="4"
+              step="0.1"
+              value={verticalExaggeration}
+              onChange={(event) => setVerticalExaggeration(Number(event.target.value))}
+            />
+          </label>
         <DemProcessingPanel
           current={displayGrid}
           baseElevation={originalGrid.minElevation}
@@ -2723,65 +2672,10 @@ export default function TerrainBlock3D({ data: originalData }: TerrainBlock3DPro
           onUndo={() => setEdits({ source: originalData, history: history?.slice(0, -1) ?? [] })}
           onReset={() => setEdits(undefined)}
         />
+        </div>
       </div>
-      </div>
-      <div className={styles.terrainLegend}>
-        {data.demAttribution && <span>{data.demAttribution}</span>}
-        <span>{sectionThickness.sourced === 0 && data.layers.length > 1
-          ? "层界起伏为示意 · 地下形状未经实测"
-          : "岩层界面为示意，产状与断层未建模"}</span>
-        {data.geologyEvidence ? (
-          <div className={styles.geologyEvidence}>
-            {data.geologyEvidence === "column" ? `区域地层柱 · ${data.geologyLocation?.nearby ? "选区内邻近点" : "选区中心点"}`
-              : data.geologyEvidence === "regional" ? "区域公开资料 · 四层示意 · 层序和厚度未实测"
-                : data.geologyEvidence === "surface" ? `地表地质图${data.surfaceLithology ? ` · ${data.surfaceLithology}` : ""} · 地下按四层推测`
-                  : "缺少可用地质记录 · 默认四层示意"}
-            {" · "}{data.geologyEvidence === "regional"
-              ? <>
-                  <a href={taishanRegionalSource.url} target="_blank" rel="noreferrer">{taishanRegionalSource.label}</a>
-                  {" · "}<a href={taishanRegionalSource.rockBodiesUrl} target="_blank" rel="noreferrer">泰山岩体资料</a>
-                </>
-              : <a href={data.geologyEvidence === "surface" ? surfaceGeologyUrl : columnUrl} target="_blank" rel="noreferrer">
-                  查看 Macrostrat 原始查询
-                </a>}
-            {" · "}<a href="https://ndcp.cgsi.cn/SWZX/front/platform" target="_blank" rel="noreferrer">查中国钻孔资料</a>
-          </div>
-        ) : null}
-        <span>{sectionThickness.sourced > 0
-          ? `层厚比例参考区域地层柱（Macrostrat） · ${sectionThickness.sourced}/${data.layers.length} 层有厚度数据${sectionThickness.sourced < data.layers.length ? " · 缺测层按已知厚度中位数占位" : ""}`
-          : sectionThickness.hasColumn
-            ? "地层名称来自 Macrostrat · 厚度未知 · 等厚示意"
-            : "切面厚度为示意"}</span>
-        {activeSurfaceTexture && (
-          <span>
-            <i className={styles.satelliteSwatch} />
-            地表卫星贴图 · {activeSurfaceTexture.label}
-          </span>
-        )}
-        {data.layers.map((layer, index) => {
-          const { id: rock, match } = rockMaterialForLayer(layer);
-          return (
-            <span className={styles.rockLegendRow} key={`${index}-${layer.name}`}>
-              <i style={{
-                backgroundColor: layer.color,
-                backgroundImage: rockTexturesEnabled ? `url(/api/rock-material/${rock}/BaseColor)` : undefined,
-              }} />
-              {index + 1}. {layer.name}
-              {sectionThickness.hasColumn ? formatLayerThickness(layer.macrostratThickness, sectionThickness.values[index]) : null}
-              {layer.rockBasis === "surface" ? " · 地表地质图"
-                : layer.rockBasis === "inferred" ? " · 推测"
-                  : layer.rockBasis === "name" ? " · 由地层名称识别"
-                    : layer.rockBasis === "schematic" ? " · 示意" : null}
-              {" · "}{!rockTexturesEnabled ? "纯色"
-                : <a href={rockMaterialSource(rock)} target="_blank" rel="noreferrer">
-                    {match === "specific" ? `${rockMaterials[rock].label}标本实拍贴图`
-                      : match === "representative" ? `代表贴图 · ${rockMaterials[rock].label}`
-                        : "岩性未确定 · 通用岩面"}
-                  </a>
-              }
-            </span>
-          );
-        })}
+          </section>
+        </aside>
       </div>
     </div>
   );

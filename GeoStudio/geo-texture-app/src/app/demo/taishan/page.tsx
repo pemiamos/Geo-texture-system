@@ -1,5 +1,6 @@
 import Link from "next/link";
 import TerrainBlock3D, { type TerrainBlockData } from "@/components/TerrainBlock3D";
+import { demoSectionLayers } from "@/lib/section-volume";
 import elevations from "../taishan-elevation.json";
 
 const terrain: TerrainBlockData = {
@@ -8,7 +9,7 @@ const terrain: TerrainBlockData = {
   demAttribution: "ASTER GDEM v2 · local Taishan subset, WGS84, 185 x 173",
   surfaceTextures: [{ id: "taishan-esri", label: "泰山实景", url: "/atlas-taishan/surface.jpg", attribution: "Imagery: Esri World Imagery" }],
   geologyEvidence: "unavailable",
-  layers: [{ name: "区域地质未载入 · 通用岩面示意", color: "#897e6a", rockBasis: "schematic" }],
+  layers: [...demoSectionLayers],
 };
 
 export default function TaishanAtlas() {

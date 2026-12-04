@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getSectionThickness } from "../../../lib/section-thickness";
+import { bedrockDepthSource, createSectionVolume, isBedrockDepthGrid, isSectionGround, sampleSectionGround, sampleSectionSides, sectionContactMode } from "../../../lib/section-volume";
 import { blenderDemMaxSide, demElevationRange, minimumDemReliefMeters } from "../../../lib/dem-processing";
 import { isRockMaterialId, rockMaterialForLayer, rockTextureOffset } from "../../../lib/rock-materials";
 import type { UrbanMesh } from "../../../lib/urban-render";
@@ -47,7 +48,7 @@ export async function POST(req: Request) {
     return message("请在已配置 Blender 的本机站点使用此功能", 403);
   }
   if (!req.headers.get("content-type")?.startsWith("application/json")) return message("需要 JSON 地块数据", 415);
-  if (!bounded(Number(req.headers.get("content-length")), 1, 44_000_000)) return message("地块数据量超出范围，请缩小选区或降低建筑密度", 413);
+  if (!bounded(Number(req.headers.get("content-length")), 1, 58_000_000)) return message("地块数据量超出范围，请缩小选区或降低建筑密度", 413);
   if (busy) return message("Blender 正在渲染另一张图，请稍后再试", 429);
   busy = true;
   let dir: string | undefined;
@@ -57,6 +58,15 @@ export async function POST(req: Request) {
     const cols = grid?.[0]?.length;
     const d = job?.dimensions;
     const lighting = job?.lighting;
+    const previewCamera = job?.previewCamera;
+    const position = previewCamera?.position;
+    const orientation = previewCamera?.orientation;
+    if (previewCamera !== undefined && (
+      !Array.isArray(position) || position.length !== 3 || !position.every(n => bounded(n, -256, 256)) ||
+      !Array.isArray(orientation) || orientation.length !== 4 || !orientation.every(n => bounded(n, -1, 1)) ||
+      !bounded(Math.hypot(...orientation), .999, 1.001) ||
+      !bounded(previewCamera?.verticalFov, 1, 179) || !bounded(previewCamera?.aspect, .05, 20)
+    )) return message("当前预览的相机参数有误，请调整视角后重试", 400);
     if (lighting !== undefined && (
       !bounded(lighting?.azimuth, 0, 359) ||
       !bounded(lighting?.altitude, 5, 85) ||
@@ -92,17 +102,24 @@ export async function POST(req: Request) {
       writeFile(path.join(dir, "building-vertices.f32"), buildingMesh.positions),
       writeFile(path.join(dir, "building-indices.u32"), buildingMesh.indices),
     ]);
+    let surfaceFile: string | undefined;
     if (job.surface && !demGrayMode) {
-      if (typeof job.surface !== "string" || !job.surface.startsWith("data:image/jpeg;base64,")) return message("无效的地表贴图", 400);
-      const jpg = Buffer.from(job.surface.slice(23), "base64");
-      if (jpg[0] !== 255 || jpg[1] !== 216) return message("无效的地表贴图", 400);
-      await writeFile(path.join(dir, "surface.jpg"), jpg);
+      const match = typeof job.surface === "string" && job.surface.length <= 12_000_000
+        ? /^data:image\/(png|jpeg);base64,/.exec(job.surface) : null;
+      if (!match) return message("无效的地表贴图", 400);
+      const png = match[1] === "png";
+      const surfaceBytes = Buffer.from(job.surface.slice(match[0].length), "base64");
+      const signature = png ? [137, 80, 78, 71, 13, 10, 26, 10] : [255, 216];
+      if (!signature.every((byte, i) => surfaceBytes[i] === byte)) return message("无效的地表贴图", 400);
+      surfaceFile = png ? "surface.png" : "surface.jpg";
+      await writeFile(path.join(dir, surfaceFile), surfaceBytes);
     }
     const rockTexturesEnabled = job.rockTexturesEnabled !== false;
-    const layers = job.layers.map((layer: { name: string; lithology?: unknown; rockMaterial?: unknown; rockBasis?: unknown }, index: number) => {
+    const layers = job.layers.map((layer: { name: string; lithology?: unknown; lithologyType?: unknown; rockMaterial?: unknown; rockBasis?: unknown }, index: number) => {
       const finish = rockMaterialForLayer({
         name: layer.name,
         lithology: typeof layer.lithology === "string" ? layer.lithology : null,
+        lithologyType: typeof layer.lithologyType === "string" ? layer.lithologyType : undefined,
         rockMaterial: layer.rockMaterial === undefined
           ? undefined : isRockMaterialId(layer.rockMaterial) ? layer.rockMaterial : null,
       });
@@ -115,6 +132,18 @@ export async function POST(req: Request) {
       };
     });
     const section = getSectionThickness(layers);
+    const contactMode = sectionContactMode(section, job.geologyEvidence);
+    const baseElevation = d.baseElevation ?? stats.minElevation;
+    const sectionTopY = Math.min(0, (stats.minElevation - baseElevation) * d.elevationScale,
+      bounded(d.sectionTopY, -3000000, 0) ? d.sectionTopY : 0);
+    const dimensions = { width: d.width, depth: d.depth, elevationScale: d.elevationScale, baseElevation, sectionTopY };
+    const ground = contactMode !== "single"
+      ? isSectionGround(job.sectionGround) ? job.sectionGround : sampleSectionGround(grid)
+      : undefined;
+    const canUseBedrockDepth = contactMode === "inferred" || contactMode === "schematic";
+    const bedrock = canUseBedrockDepth && isBedrockDepthGrid(job.sectionBedrock) ? job.sectionBedrock : undefined;
+    const volume = createSectionVolume(dimensions, section.fractions, contactMode, ground, bedrock);
+    const sectionColumns = sampleSectionSides(grid, volume).flatMap(side => side.slice(0, -1).map(point => point.heights));
     const geologyNote = section.sourced > 0
       ? `Geology: Macrostrat regional thickness ratios (${section.sourced}/${job.layers.length} layers)${section.sourced < job.layers.length ? "; missing thicknesses shown as placeholders" : ""}`
       : `Geology: schematic thickness${section.hasColumn || job.geologyEvidence === "column"
@@ -124,10 +153,15 @@ export async function POST(req: Request) {
             : job.geologyEvidence === "unavailable" ? ` (${job.layers.length} schematic layers, no usable geology records)` : ""}`;
     const surfaceNote = typeof job.attribution === "string" ? job.attribution.slice(0, 300) : "";
     const editNote = job.terrainEdited === true ? "DEM locally processed for illustration" : "";
+    const contactNote = {
+      inferred: "Section: terrain-guided cover thickness and schematic contacts",
+      schematic: "Section: terrain-guided cover and schematic contacts; no local subsurface data",
+      column: "Section: terrain-guided schematic contacts, regional stratigraphic sequence",
+      single: "Section: one geological unit shown",
+    }[contactMode];
     const attribution = [
-      [geologyNote, section.sourced === 0 && layers.length > 1
-        ? "Section contacts: illustrative relief; subsurface shape unmeasured"
-        : "Section contacts: schematic planar layout"].join(" | "),
+      [geologyNote, bedrock ? "Shallow contact: 250 m depth-to-bedrock prediction; data gaps and deep contacts schematic" : contactNote].join(" | "),
+      bedrock ? bedrockDepthSource : "",
       [`Terrain mesh: ${cols}x${grid.length}`, editNote, demGrayMode ? "DEM gray relief (no satellite imagery)" : ""].filter(Boolean).join(" | "),
       surfaceNote,
       (urbanMeshes.length || buildingMesh) && !demGrayMode && !surfaceNote.includes("OpenStreetMap contributors")
@@ -137,7 +171,7 @@ export async function POST(req: Request) {
       urbanMeshes.some(mesh => mesh.kind === "bridges") && !demGrayMode ? "Bridge deck heights: schematic" : "",
     ].filter(Boolean).join("\n");
     await writeFile(path.join(dir, "terrain.json"), JSON.stringify({
-      elevations: grid, dimensions: d, layers, view: job.view, attribution, rockTexturesEnabled, demGrayMode,
+      elevations: grid, dimensions, sectionColumns, layers, view: job.view, previewCamera, surfaceFile, attribution, rockTexturesEnabled, demGrayMode,
       atlasSurface: job.atlasSurface === true && !demGrayMode,
       urbanMeshes: demGrayMode ? [] : urbanMeshes,
       buildingMeshColor: buildingMesh?.color,
@@ -148,13 +182,15 @@ export async function POST(req: Request) {
         ambient: lighting.ambient,
         softness: lighting.softness,
       },
-      geologyEvidence: typeof job.geologyEvidence === "string" ? job.geologyEvidence : undefined,
-      layerFractions: section.sourced > 0 ? section.fractions : undefined,
     }));
     const script = path.join(process.cwd(), "blender", "render_block.py");
-    await run(binary, ["--background", "--factory-startup", "--disable-autoexec", "-t", "4",
+    const threads = previewCamera ? Math.min(availableParallelism(), 12) : 4;
+    const { stdout } = await run(binary, ["--background", "--factory-startup", "--disable-autoexec", "-t", String(threads),
       "--python-exit-code", "1", "--python", script, "--", dir],
-      { timeout: 420_000, windowsHide: true, maxBuffer: 4_000_000 });
+      { timeout: 600_000, windowsHide: true, maxBuffer: 4_000_000 });
+    const backend = stdout.includes("GeoStudio Cycles GPU failed") ? "CPU fallback" :
+      stdout.match(/GeoStudio Cycles backend: ([A-Z]+)/)?.[1];
+    if (backend) console.info("GeoStudio Blender finished with", backend);
     const png = await readFile(path.join(dir, "render.png"));
     return new Response(png, { headers: { "Content-Type": "image/png", "Cache-Control": "no-store" } });
   } catch (error) {

@@ -5,6 +5,7 @@ import {useEffect, useState} from "react";
 import TerrainBlock3D, {type TerrainBlockData} from "@/components/TerrainBlock3D";
 import {loadSurfaceDem, sampleMesh, surfaceGrids} from "@/lib/surface-dem";
 import {demSampling} from "@/lib/dem-processing";
+import {demoSectionLayers} from "@/lib/section-volume";
 
 const bounds = {west:116.93,east:117.28,south:36.13,north:36.4};
 
@@ -19,7 +20,7 @@ export default function TaishanMassif() {
       const data: TerrainBlockData = {bounds,elevations:sampleMesh(grid,rows,cols),
         minElevation:grid.minElevation,maxElevation:grid.maxElevation,
         demAttribution:"Mapzen Terrain Tiles · SRTM / GMTED · Taishan massif",
-        geologyEvidence:"unavailable",layers:[{name:"泰山全山 · 侧壁厚度示意",color:"#948979",rockBasis:"schematic"}]};
+        geologyEvidence:"unavailable",layers:[...demoSectionLayers]};
       surfaceGrids.set(data,grid);
       setBlock(data);
     }).catch(()=>{if(!controller.signal.aborted)setError("高程样本未能读取，请刷新重试。");});

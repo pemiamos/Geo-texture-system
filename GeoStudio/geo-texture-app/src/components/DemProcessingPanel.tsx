@@ -45,8 +45,8 @@ export default function DemProcessingPanel({ current, baseElevation, originalRel
   };
 
   return (
-    <details>
-      <summary>DEM 局部处理{canUndo ? " · 已应用" : ""}</summary>
+    <div>
+      <p>DEM 局部处理{canUndo ? " · 已应用" : ""}</p>
       <label>强度 {strength}%
         <input type="range" min="1" max="100" value={strength}
           onChange={event => setStrength(Number(event.target.value))} />
@@ -61,6 +61,6 @@ export default function DemProcessingPanel({ current, baseElevation, originalRel
         <button type="button" disabled={!canUndo} onClick={() => { onReset(); setMessage(""); }}>恢复全部</button>
       </div>
       {(!hasData || message) && <p role="status">{hasData ? message : "该选区暂无有效 DEM。"}</p>}
-    </details>
+    </div>
   );
 }

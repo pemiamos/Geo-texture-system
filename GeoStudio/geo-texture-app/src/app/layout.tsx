@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import ClientPatternDefs from "@/components/ClientPatternDefs";
 import PatternDefs from "@/components/PatternDefs";
 
 export const metadata: Metadata = {
@@ -15,7 +16,7 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body>
-        <PatternDefs />
+        {process.env.NEXT_PUBLIC_GEOSTUDIO_STATIC === "1" ? <ClientPatternDefs /> : <PatternDefs />}
         {children}
       </body>
     </html>

@@ -13,7 +13,8 @@ import { getThicknessRange } from "../lib/section-thickness";
 import { loadSelectionVectors, waterCredit } from "../lib/hydro-data";
 import { getSelectionDem, surfaceGrids } from "../lib/surface-dem";
 import { demElevationRange, demSampling, demSamplingLabel, minimumDemReliefMeters } from "../lib/dem-processing";
-import { isRockMaterialId, rockMaterials, type RockMaterialId } from "../lib/rock-materials";
+import { buildEsriImagery, type ImageryTileProgress } from "../lib/esri-imagery";
+import { rockMaterials, rockTextureForLithology, type RockMaterialId } from "../lib/rock-materials";
 import TerrainBlock3D, {
   type SurfaceTextureOption,
   type TerrainBlockData,
@@ -63,12 +64,8 @@ function setMapCursor(mapInstance: mapboxgl.Map, cursor: string) {
 const selectionSourceId = "terrain-block-selection-source";
 const selectionFillLayerId = "terrain-block-selection-fill";
 const selectionOutlineLayerId = "terrain-block-selection-outline";
-const esriImageryTileUrl = "https://server.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 const maxSatelliteTextureSize = 1280;
 const minSatelliteTextureSize = 320;
-const maxEsriTextureZoom = 16;
-const minEsriTextureZoom = 8;
-const esriTileSize = 256;
 const defaultSurfaceTextureStyle = "bag326/cluwjr06f002o01pphuck9mrm";
 const defaultGridBaseTextureStyle = "mapbox/outdoors-v12";
 const chinaStartCenters: Array<[number, number]> = [
@@ -117,7 +114,7 @@ interface MacrostratColumnUnit {
   min_thick?: number;
   max_thick?: number;
   color?: string;
-  lith?: Array<{ name?: string; type?: string; class?: string }>;
+  lith?: Array<{ name?: string; group?: string; type?: string; class?: string }>;
 }
 
 // 岩性关键字 → 图例贴图 / 中文名 / 颜色
@@ -140,12 +137,16 @@ const lithTextureTable: Array<[string, { file: string; name: string; color: stri
   ["coal", { file: "legend_31_coal.png", name: "煤", color: "#23211f" }],
   ["chert", { file: "legend_18_bedded_chert.png", name: "燧石", color: "#9aa0a6" }],
   ["gypsum", { file: "legend_37_gypsum.png", name: "石膏", color: "#e2d7c0" }],
+  ["anhydrite", { file: "legend_37_gypsum.png", name: "硬石膏", color: "#d1cebe" }],
+  ["evaporite", { file: "legend_37_gypsum.png", name: "蒸发岩", color: "#ddd2bf" }],
   ["salt", { file: "legend_38_salt.png", name: "盐岩", color: "#e8e2d2" }],
   ["sand", { file: "legend_02_sand.png", name: "砂", color: "#e0c48a" }],
   ["gravel", { file: "legend_03_gravel_and_stratified_drift.png", name: "砂砾", color: "#c9b08a" }],
   ["basalt", { file: "legend_52_basaltic_flows.png", name: "玄武岩", color: "#46464e" }],
   ["andesite", { file: "legend_53_bedded_lava_andesitic.png", name: "安山岩", color: "#8a7a6a" }],
   ["rhyolite", { file: "legend_50_volcanic_breccia_and_tuff.png", name: "流纹岩", color: "#c9b6a0" }],
+  ["obsidian", { file: "legend_52_basaltic_flows.png", name: "黑曜岩", color: "#51443f" }],
+  ["pumice", { file: "legend_50_volcanic_breccia_and_tuff.png", name: "浮石", color: "#c8c3b7" }],
   ["tuff", { file: "legend_50_volcanic_breccia_and_tuff.png", name: "凝灰岩", color: "#bdb29c" }],
   ["volcanic", { file: "legend_52_basaltic_flows.png", name: "火山岩", color: "#6a5a55" }],
   ["granite", { file: "legend_55_granite.png", name: "花岗岩", color: "#d8b0a0" }],
@@ -159,41 +160,54 @@ const lithTextureTable: Array<[string, { file: string; name: string; color: stri
   ["marble", { file: "legend_20_marble.png", name: "大理岩", color: "#e0e0e0" }],
 ];
 
-const lithClassDefault: Record<string, { file: string; name: string; color: string }> = {
+type LithologyInfo = { name: string; color: string; file?: string; family?: string };
+
+const lithClassDefault: Partial<Record<string, LithologyInfo>> = {
   sedimentary: { file: "legend_08_massive_sandstone.png", name: "沉积岩", color: "#b0a080" },
   igneous: { file: "legend_55_granite.png", name: "火成岩", color: "#6a5f5a" },
   metamorphic: { file: "legend_45_gneiss.png", name: "变质岩", color: "#8a8a92" },
+  plutonic: { file: "legend_57_massive_igneous_rock_57.png", name: "侵入性火成岩", color: "#8e837c" },
+  intrusive: { file: "legend_57_massive_igneous_rock_57.png", name: "侵入性火成岩", color: "#8e837c" },
+};
+const lithCategoryNames: Record<string, string> = {
+  extrusive: "volcanic", "extrusive igneous": "volcanic",
+  "intrusive igneous": "intrusive", "plutonic igneous": "plutonic",
+  evaporites: "evaporite", evaporitic: "evaporite",
 };
 
 const unknownLithology = { name: "岩性未知", color: "#8a837c" };
 
-function lithInfoFromName(name: string) {
-  return lithTextureTable.find(([keyword]) => new RegExp(`\\b${keyword}\\b`, "i").test(name))?.[1];
+function lithInfoFromName(name: string, allowEmbedded = false): LithologyInfo | undefined {
+  const word = name.trim().toLowerCase().replace(/\s+/g, " ");
+  const key = word.replace(/ rocks?$/, "");
+  const category = Object.hasOwn(lithCategoryNames, key) ? lithCategoryNames[key] : key;
+  const exact = lithTextureTable.find(([keyword]) => keyword === category)?.[1] ??
+    (Object.hasOwn(lithClassDefault, category) ? lithClassDefault[category] : undefined);
+  if (exact) return exact;
+  const material = rockTextureForLithology(word);
+  if (material?.match === "specific") {
+    const label = rockMaterials[material.id].label;
+    return lithTextureTable.find(([, info]) => info.name === label)?.[1] ?? { ...unknownLithology, name: label };
+  }
+  if (material) return { ...unknownLithology, name };
+  if (allowEmbedded) return lithTextureTable.find(([keyword]) => new RegExp(`\\b${keyword}\\b`, "i").test(name))?.[1];
 }
 
-function lithInfoForUnit(unit: MacrostratColumnUnit): { name: string; color: string; file?: string } {
+function lithInfoForUnit(unit: MacrostratColumnUnit): LithologyInfo {
   const liths = unit.lith ?? [];
   for (const lith of liths) {
-    for (const value of [lith.name, lith.type]) {
-      const match = value ? lithInfoFromName(value) : undefined;
-      if (match) return match;
+    const family = [lith.group, lith.type, lith.class].find(value => value && rockTextureForLithology(value));
+    const names = lith.name?.split(/[;,|\/，；]/) ?? [];
+    for (const name of names) {
+      const rawName = name.trim();
+      if (!rawName || /^(?:unknown|unspecified|undifferentiated|unclassified|rocks?)$/i.test(rawName)) continue;
+      const match = lithInfoFromName(rawName) ?? lithInfoFromName(rawName, true);
+      return match ?? { ...unknownLithology, name: rawName, family };
     }
-    const rawName = lith.name?.trim();
-    if (/^sedimentary(?: rocks?)?$/i.test(rawName ?? "")) return lithClassDefault.sedimentary;
-    if (rawName && !/^(?:unknown|unspecified|undifferentiated|unclassified|rock)$/i.test(rawName)) {
-      return { ...unknownLithology, name: rawName };
-    }
+    const match = family && lithInfoFromName(family);
+    if (match) return match;
   }
-  const cls = (liths[0]?.class ?? "").toLowerCase();
-  if (cls.includes("igneous")) return lithClassDefault.igneous;
-  if (cls.includes("metamorphic")) return lithClassDefault.metamorphic;
-  if (cls.includes("sedimentary")) return lithClassDefault.sedimentary;
   return unknownLithology;
-}
-
-function materialForLithology(name: string) {
-  return Object.keys(rockMaterials).find((key): key is RockMaterialId =>
-    isRockMaterialId(key) && rockMaterials[key].label === name) ?? null;
 }
 
 async function macrostratAt<T>(endpoint: string, lat: number, lng: number): Promise<T[]> {
@@ -210,12 +224,11 @@ async function macrostratAt<T>(endpoint: string, lat: number, lng: number): Prom
 }
 
 function surfaceBasedLayers(unit: MacrostratUnit, info: ReturnType<typeof lithInfoForUnit>): TerrainLayer[] {
-  const rock = materialForLithology(info.name);
   const anchor: TerrainLayer = {
     name: info === unknownLithology ? "地表地质单元" : info.name,
     color: unit.color || info.color,
     lithology: info === unknownLithology ? null : info.name,
-    rockMaterial: rock,
+    lithologyType: info.family,
     rockBasis: "surface",
   };
   const inferred = (name: string, color: string, rockMaterial: RockMaterialId): TerrainLayer => ({
@@ -249,7 +262,7 @@ function buildLayersFromUnits(units: MacrostratColumnUnit[]): TerrainLayer[] | n
   list = list.slice().sort((a, b) => (Number(a.t_age) || 0) - (Number(b.t_age) || 0));
   const identified = list.map(unit => {
     const reported = lithInfoForUnit(unit);
-    const named = reported === unknownLithology ? lithInfoFromName([unit.unit_name, unit.Fm].join(" ")) : undefined;
+    const named = reported === unknownLithology ? lithInfoFromName([unit.unit_name, unit.Fm].join(" "), true) : undefined;
     return { unit, info: named ?? reported, rockBasis: named ? "name" as const : undefined };
   });
   if (list.length > maxRealLayers) {
@@ -264,7 +277,7 @@ function buildLayersFromUnits(units: MacrostratColumnUnit[]): TerrainLayer[] | n
     const candidates = new Map<string, typeof original.info>();
     if (original.info === unknownLithology && unit.Fm?.trim()) {
       for (const other of identified) {
-        if (other.unit.Fm === unit.Fm && materialForLithology(other.info.name)) {
+        if (other.unit.Fm === unit.Fm && rockTextureForLithology(other.info.name)?.match === "specific") {
           candidates.set(other.info.name, other.info);
         }
       }
@@ -278,7 +291,7 @@ function buildLayersFromUnits(units: MacrostratColumnUnit[]): TerrainLayer[] | n
       color: unit.color || info.color,
       textureFile: info.file,
       lithology: info === unknownLithology ? null : info.name,
-      rockMaterial: materialForLithology(info.name),
+      lithologyType: info.family,
       rockBasis: inferred ? "inferred" : original.rockBasis,
       macrostratThickness: getThicknessRange(unit.min_thick, unit.max_thick),
     };
@@ -420,131 +433,6 @@ function buildMapboxStaticTextureUrl(bounds: TerrainBlockData["bounds"], token?:
   return `https://api.mapbox.com/styles/v1/${normalizedStylePath}/static/${bbox}/${width}x${height}@2x?${params.toString()}`;
 }
 
-function normalizedMercatorX(lng: number) {
-  return (lng + 180) / 360;
-}
-
-function normalizedMercatorYForTexture(lat: number) {
-  const clampedLat = Math.min(Math.max(lat, -85.05112878), 85.05112878);
-  return (1 - Math.log(Math.tan(Math.PI / 4 + (clampedLat * Math.PI) / 360)) / Math.PI) / 2;
-}
-
-function chooseEsriTextureZoom(bounds: TerrainBlockData["bounds"], targetWidth: number, targetHeight: number) {
-  const westX = normalizedMercatorX(bounds.west);
-  const eastX = normalizedMercatorX(bounds.east);
-  const northY = normalizedMercatorYForTexture(bounds.north);
-  const southY = normalizedMercatorYForTexture(bounds.south);
-  const xSpan = Math.max(eastX - westX, 0.000001);
-  const ySpan = Math.max(southY - northY, 0.000001);
-  const requiredScale = Math.max(targetWidth / xSpan, targetHeight / ySpan);
-  return clamp(Math.ceil(Math.log2(requiredScale / 256)), minEsriTextureZoom, maxEsriTextureZoom);
-}
-
-function loadImage(url: string) {
-  return new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    const timeout = window.setTimeout(() => {
-      image.onload = null;
-      image.onerror = null;
-      image.removeAttribute("src");
-      reject(new Error("Imagery tile request timed out"));
-    }, 6000);
-    image.crossOrigin = "anonymous";
-    image.onload = () => {
-      window.clearTimeout(timeout);
-      resolve(image);
-    };
-    image.onerror = () => {
-      window.clearTimeout(timeout);
-      reject(new Error("Imagery tile request failed"));
-    };
-    image.src = url;
-  });
-}
-
-async function buildEsriImageryTextureDataUrl(bounds: TerrainBlockData["bounds"]) {
-  const { width, height } = getSatelliteTextureSize(bounds);
-  const zoom = chooseEsriTextureZoom(bounds, width, height);
-  const tileCount = 2 ** zoom;
-  const westWorld = normalizedMercatorX(bounds.west) * tileCount;
-  const eastWorld = normalizedMercatorX(bounds.east) * tileCount;
-  const northWorld = normalizedMercatorYForTexture(bounds.north) * tileCount;
-  const southWorld = normalizedMercatorYForTexture(bounds.south) * tileCount;
-  const minTileX = Math.floor(westWorld);
-  const maxTileX = Math.ceil(eastWorld) - 1;
-  const minTileY = Math.floor(northWorld);
-  const maxTileY = Math.ceil(southWorld) - 1;
-  const mosaicWidth = Math.max((maxTileX - minTileX + 1) * esriTileSize, esriTileSize);
-  const mosaicHeight = Math.max((maxTileY - minTileY + 1) * esriTileSize, esriTileSize);
-  const mosaicCanvas = document.createElement("canvas");
-  mosaicCanvas.width = mosaicWidth;
-  mosaicCanvas.height = mosaicHeight;
-  const mosaicContext = mosaicCanvas.getContext("2d");
-  if (!mosaicContext) return undefined;
-
-  mosaicContext.fillStyle = "#d8e0d2";
-  mosaicContext.fillRect(0, 0, mosaicWidth, mosaicHeight);
-  mosaicContext.imageSmoothingEnabled = false;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const context = canvas.getContext("2d");
-  if (!context) return undefined;
-
-  context.fillStyle = "#d8e0d2";
-  context.fillRect(0, 0, width, height);
-
-  const tileJobs: Promise<void>[] = [];
-  let loadedTiles = 0;
-
-  for (let tileX = minTileX; tileX <= maxTileX; tileX++) {
-    for (let tileY = minTileY; tileY <= maxTileY; tileY++) {
-      const wrappedX = ((tileX % tileCount) + tileCount) % tileCount;
-      if (tileY < 0 || tileY >= tileCount) continue;
-
-      const url = esriImageryTileUrl
-        .replace("{z}", String(zoom))
-        .replace("{y}", String(tileY))
-        .replace("{x}", String(wrappedX));
-
-      tileJobs.push(loadImage(url).then((image) => {
-        const left = (tileX - minTileX) * esriTileSize;
-        const top = (tileY - minTileY) * esriTileSize;
-        mosaicContext.drawImage(image, left, top, esriTileSize, esriTileSize);
-        loadedTiles += 1;
-      }).catch(() => undefined));
-    }
-  }
-
-  await Promise.all(tileJobs);
-  if (!loadedTiles) return undefined;
-
-  const sourceX = (westWorld - minTileX) * esriTileSize;
-  const sourceY = (northWorld - minTileY) * esriTileSize;
-  const sourceWidth = Math.min(Math.max((eastWorld - westWorld) * esriTileSize, 1), mosaicWidth - sourceX);
-  const sourceHeight = Math.min(Math.max((southWorld - northWorld) * esriTileSize, 1), mosaicHeight - sourceY);
-  context.imageSmoothingEnabled = true;
-  context.imageSmoothingQuality = "high";
-  context.drawImage(
-    mosaicCanvas,
-    sourceX,
-    sourceY,
-    sourceWidth,
-    sourceHeight,
-    0,
-    0,
-    width,
-    height,
-  );
-
-  try {
-    return canvas.toDataURL("image/png");
-  } catch {
-    return undefined;
-  }
-}
-
 function getRandomChinaStartView() {
   const [lng, lat] = chinaStartCenters[Math.floor(Math.random() * chinaStartCenters.length)];
   const lngJitter = (Math.random() - 0.5) * 0.7;
@@ -649,10 +537,14 @@ export default function MapSelector() {
   const [hasProfile, setHasProfile] = useState(false);
   const [isEstimating, setIsEstimating] = useState(false);
   const [isRenderingBlock, setIsRenderingBlock] = useState(false);
+  const [imageryProgress, setImageryProgress] = useState<ImageryTileProgress>();
   const [terrainError, setTerrainError] = useState("");
   const terrainRequest = useRef(0);
+  const imageryRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => imageryRequest.current?.abort(), []);
   const [terrainBlock, setTerrainBlock] = useState<TerrainBlockData | null>(null);
   const [profileHeight, setProfileHeight] = useState<number | null>(null);
+  const [returnToMap, setReturnToMap] = useState(false);
   const [showContours, setShowContours] = useState(false);
   const d3Container = useRef<SVGSVGElement>(null);
   const mapContainer = useRef<HTMLDivElement>(null);
@@ -675,6 +567,11 @@ export default function MapSelector() {
       center: startView.center,
       zoom: startView.zoom,
     });
+
+    const mapResize = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width && entry.contentRect.height) map.current?.resize();
+    });
+    mapResize.observe(mapContainer.current);
 
     map.current.addControl(new mapboxgl.NavigationControl(), "top-right");
 
@@ -789,6 +686,7 @@ export default function MapSelector() {
     });
 
     return () => {
+      mapResize.disconnect();
       if (map.current) {
         map.current.remove();
         map.current = null;
@@ -945,8 +843,12 @@ export default function MapSelector() {
     if (!map.current) return;
 
     const request = ++terrainRequest.current;
+    imageryRequest.current?.abort();
+    const imageryController = new AbortController();
+    imageryRequest.current = imageryController;
     const mapInstance = map.current;
     setIsRenderingBlock(true);
+    setImageryProgress(undefined);
     setTerrainError("");
     setHasProfile(false);
     setTerrainBlock(null);
@@ -963,7 +865,7 @@ export default function MapSelector() {
       ], { exaggerated: false }) ?? NaN),
     );
     const token = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
-    const [geology, hydrography, esriSurfaceTextureUrl, demResult] = await Promise.all([
+    const [geology, hydrography, esriImagery, demResult] = await Promise.all([
       inferTerrainLayers(bounds),
       loadSelectionVectors(bounds,AbortSignal.timeout(12000))
         .then(({ water, urban, settlements })=>({features:water,urban,settlements,source:waterCredit}))
@@ -971,7 +873,13 @@ export default function MapSelector() {
           const features=await fetchOsmWaterFeatures(bounds);
           return {features,urban:undefined,settlements:undefined,source:features.length ? "© OpenStreetMap contributors · 内陆水系，海域数据未取得" : "水域数据未取得"};
         }),
-      buildEsriImageryTextureDataUrl(bounds).catch(() => undefined),
+      buildEsriImagery(bounds, getSatelliteTextureSize(bounds), {
+        maxZoom: 16,
+        signal: imageryController.signal,
+        report: progress => {
+          if (request === terrainRequest.current) setImageryProgress(progress);
+        },
+      }).catch(() => undefined),
       getSelectionDem(bounds, rows, cols, token),
     ]);
     if (request !== terrainRequest.current) return;
@@ -1003,10 +911,10 @@ export default function MapSelector() {
       provider: "mapbox" as const,
     } : undefined;
     const surfaceTextures: SurfaceTextureOption[] = [
-      ...(esriSurfaceTextureUrl ? [{
+      ...(esriImagery?.url ? [{
         id: "esri",
         label: "Esri",
-        url: esriSurfaceTextureUrl,
+        url: esriImagery.url,
         attribution: "Esri, Maxar, Earthstar Geographics, and the GIS User Community",
         provider: "esri" as const,
       }] : []),
@@ -1032,6 +940,7 @@ export default function MapSelector() {
       surfaceTextureLabel: defaultSurfaceTexture ? "地表卫星贴图" : undefined,
       surfaceAttribution: defaultSurfaceTexture?.attribution,
       surfaceTextures,
+      esriTileProgress: esriImagery?.progress,
       gridBaseTexture,
       waterFeatures:hydrography.features, waterSource:hydrography.source,
       urban:hydrography.urban,
@@ -1039,6 +948,7 @@ export default function MapSelector() {
     };
     if (surfaceGrid) surfaceGrids.set(block,surfaceGrid);
     setTerrainBlock(block);
+    setReturnToMap(false);
     setIsRenderingBlock(false);
   }, [inferTerrainLayers]);
 
@@ -1093,6 +1003,7 @@ export default function MapSelector() {
 
   const generateProfile = async () => {
     terrainRequest.current += 1;
+    imageryRequest.current?.abort();
     setIsRenderingBlock(false);
     setTerrainError("");
     setIsDrawing(false);
@@ -1317,7 +1228,8 @@ export default function MapSelector() {
     addLabel(500, 320, l4Info.name);
   };
 
-  const profileOpen = hasProfile || isEstimating || Boolean(terrainBlock) || isRenderingBlock || Boolean(terrainError);
+  const terrainWorkspaceOpen = Boolean(terrainBlock) && !isRenderingBlock && !returnToMap;
+  const profileOpen = terrainWorkspaceOpen || hasProfile || isEstimating || isRenderingBlock || Boolean(terrainError);
 
   const handleDividerDown = useCallback((event: React.PointerEvent) => {
     event.preventDefault();
@@ -1329,9 +1241,8 @@ export default function MapSelector() {
       if (!draggingDivider.current || !containerRef.current) return;
       // 距底部高度 = 下视窗高度；夹在合理范围，避免拖到看不见
       const rect = containerRef.current.getBoundingClientRect();
-      const next = clamp(rect.bottom - e.clientY, 160, rect.height - 140);
+      const next = clamp(rect.bottom - e.clientY, 215, Math.max(215, rect.height - 170));
       setProfileHeight(next);
-      map.current?.resize();
     }
     function onUp() {
       draggingDivider.current = false;
@@ -1339,19 +1250,20 @@ export default function MapSelector() {
       document.body.style.cursor = "";
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      map.current?.resize();
+      window.removeEventListener("pointercancel", onUp);
     }
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }, []);
 
   return (
-    <div className={styles.container} ref={containerRef}>
-      {/* Top Map Section */}
-      <div className={styles.mapArea}>
-        <div className={styles.mapOverlay}>
-          <div className={styles.mapControls}>
+    <div className={`${styles.container} ${profileOpen ? styles.withProfile : ""} ${terrainWorkspaceOpen ? styles.fullTerrain : ""}`} ref={containerRef}>
+      <div className={styles.mapWorkspace} hidden={terrainWorkspaceOpen}>
+        <div className={styles.mapToolbar} role="group" aria-label="地图工具">
             <button
+              type="button"
+              aria-pressed={isDrawing}
               className={`${styles.controlBtn} ${isDrawing ? styles.active : ""}`}
               onClick={() => {
                 setIsSelectingBlock(false);
@@ -1362,6 +1274,8 @@ export default function MapSelector() {
               <PenTool size={16} /> 绘制剖面线
             </button>
             <button
+              type="button"
+              aria-pressed={isSelectingBlock}
               className={`${styles.controlBtn} ${isSelectingBlock ? styles.active : ""}`}
               onClick={() => {
                 setIsDrawing(false);
@@ -1370,57 +1284,86 @@ export default function MapSelector() {
             >
               <Square size={16} /> 框选 3D 地块
             </button>
-            <a className={styles.controlBtn} href="/demo/taishan-massif">泰山纯 DEM 试色</a>
-            <a className={styles.controlBtn} href="/demo/pearl-estuary">珠江口河海试色</a>
-            <a className={styles.controlBtn} href="/demo/kowloon">九龙东路网与建筑</a>
             <button
+              type="button"
+              aria-pressed={showContours}
               className={`${styles.controlBtn} ${showContours ? styles.active : ""}`}
               onClick={() => setShowContours((v) => !v)}
             >
               <MapIcon size={16} /> 等高线
             </button>
             {(isDrawing || hasDrawnLine) && (
-              <button className={styles.actionBtn} onClick={generateProfile}>
+              <button className={styles.actionBtn} type="button" onClick={generateProfile}>
                 生成地质剖面
               </button>
             )}
-          </div>
-
+            <details className={styles.mapExamples}>
+              <summary className={styles.controlBtn}>示例选区</summary>
+              <div className={styles.mapExampleLinks}>
+                <a href="/demo/taishan-massif">泰山纯 DEM 试色</a>
+                <a href="/demo/pearl-estuary">珠江口河海试色</a>
+                <a href="/demo/kowloon">九龙东路网与建筑</a>
+              </div>
+            </details>
+            {terrainBlock && returnToMap && (
+              <button className={styles.actionBtn} type="button" onClick={() => {
+                setIsDrawing(false);
+                setIsSelectingBlock(false);
+                setReturnToMap(false);
+              }}>查看 3D 地块</button>
+            )}
+      </div>
+      {isDrawing && <p className={styles.drawingHint} role="status">在地图上点击剖面线的起点和终点。</p>}
+      {isSelectingBlock && <p className={styles.drawingHint} role="status">在地图上拖动，框出 3D 地块范围。</p>}
+      <div className={styles.mapArea}>
           {!process.env.NEXT_PUBLIC_MAPBOX_TOKEN && (
             <div className={styles.mapPlaceholder}>
               <MapIcon size={48} className={styles.mapIcon} />
               <h3>Mapbox GL JS 模块</h3>
               <p>请在 .env.local 中配置 NEXT_PUBLIC_MAPBOX_TOKEN</p>
-              {isDrawing && <div className={styles.drawingHint}>在地图上点击绘制 A-B 剖面线...</div>}
-              {isSelectingBlock && <div className={styles.drawingHint}>按住鼠标拖出 3D 地块范围...</div>}
             </div>
           )}
-        </div>
 
         {/* Actual Map Container */}
         <div ref={mapContainer} style={{ width: "100%", height: "100%" }} />
       </div>
+      </div>
 
       {/* Draggable divider between the map and the profile/3D viewport */}
-      {profileOpen && (
+      {profileOpen && !terrainWorkspaceOpen && (
         <div
           className={styles.dragDivider}
           role="separator"
           aria-orientation="horizontal"
+          aria-label="调整地图与剖面高度"
+          tabIndex={0}
           title="拖动调整上下视窗大小"
           onPointerDown={handleDividerDown}
           onDoubleClick={() => setProfileHeight(null)}
+          onKeyDown={(event) => {
+            const container = containerRef.current;
+            if (event.key === "Home") {
+              event.preventDefault();
+              setProfileHeight(null);
+            } else if (container && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+              event.preventDefault();
+              const height = profileHeight ?? container.clientHeight * 0.62;
+              setProfileHeight(clamp(height + (event.key === "ArrowUp" ? 24 : -24), 215, Math.max(215, container.clientHeight - 170)));
+            }
+          }}
         />
       )}
 
       {/* Bottom Profile Section */}
       <div
         className={`${styles.profileArea} ${profileOpen ? styles.open : ""}`}
-        style={profileOpen && profileHeight != null ? { height: profileHeight, transition: "none" } : undefined}
+        hidden={!profileOpen}
+        style={profileOpen && !terrainWorkspaceOpen && profileHeight != null ? { height: profileHeight } : undefined}
       >
         <div className={styles.profileHeader}>
           <h3>{terrainBlock || isRenderingBlock || terrainError ? "DEM + 地下岩层 3D 地块" : "AI 生成的地下地质剖面"}</h3>
-          {hasProfile && (
+          {terrainWorkspaceOpen && <button className={styles.exportBtn} type="button" onClick={() => setReturnToMap(true)}>返回地图</button>}
+          {hasProfile && !terrainWorkspaceOpen && (
             <button className={styles.exportBtn}>
               <Download size={14} /> 导出 SVG
             </button>
@@ -1430,11 +1373,22 @@ export default function MapSelector() {
         <div className={styles.profileContent}>
           {(isEstimating || isRenderingBlock) && (
             <div className={styles.loader}>
-              <RefreshCw size={24} className={styles.spin} />
+              <RefreshCw size={24} className={styles.spin} aria-hidden="true" />
               {isRenderingBlock ? (
                 <>
-                  <span>正在采样 Mapbox DEM...</span>
-                  <span>正在构建 3D 地形块和地下岩层...</span>
+                  <span role="status">{imageryProgress?.stage === "repairing"
+                    ? "正在用低一级影像补图…" : imageryProgress?.stage === "done"
+                    ? "卫星影像加载结束，正在生成地块…" : "正在加载卫星影像…"}</span>
+                  {imageryProgress && imageryProgress.total > 0 && (
+                    <>
+                      <progress className={styles.imageryProgress} aria-label="卫星影像覆盖进度"
+                        value={imageryProgress.loaded} max={imageryProgress.total} />
+                      <span>已覆盖 {imageryProgress.loaded} / {imageryProgress.total} 张
+                        {imageryProgress.filled > 0 && ` · 已补 ${imageryProgress.filled} 张`}
+                        {imageryProgress.stage === "done" && imageryProgress.total > imageryProgress.loaded &&
+                          ` · ${imageryProgress.total - imageryProgress.loaded} 张仍缺图`}</span>
+                    </>
+                  )}
                 </>
               ) : (
                 <>

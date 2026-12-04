@@ -6,6 +6,7 @@ import TerrainBlock3D, {type TerrainBlockData} from "@/components/TerrainBlock3D
 import {loadSurfaceDem, sampleMesh, surfaceGrids} from "@/lib/surface-dem";
 import {loadSelectionVectors, waterCredit} from "@/lib/hydro-data";
 import {demSampling} from "@/lib/dem-processing";
+import {demoSectionLayers} from "@/lib/section-volume";
 
 const bounds = {west:113.32,east:113.87,south:22.02,north:22.48};
 
@@ -20,7 +21,7 @@ export default function PearlEstuary() {
       const data: TerrainBlockData = {bounds,waterFeatures,waterSource:waterCredit,urban,settlements,elevations:sampleMesh(grid,rows,cols),
         minElevation:grid.minElevation,maxElevation:grid.maxElevation,
         demAttribution:"Mapzen Terrain Tiles · Pearl River estuary",
-        geologyEvidence:"unavailable",layers:[{name:"珠江口 · 侧壁厚度示意",color:"#948979",rockBasis:"schematic"}]};
+        geologyEvidence:"unavailable",layers:[...demoSectionLayers]};
       surfaceGrids.set(data,grid);
       setBlock(data);
     }).catch(()=>{if(!controller.signal.aborted)setError("高程样本未能读取，请刷新重试。");});

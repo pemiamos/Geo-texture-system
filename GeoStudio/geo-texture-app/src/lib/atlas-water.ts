@@ -7,7 +7,11 @@ export const hydroPalettes = {
   jade:{name:"北部湾 · 青瓷",shore:"#cbe5d9",sea:"#82bdb6",lake:"#a0d0c6",river:"#468992",stream:"#73a8a6"},
   slate:{name:"鄱阳 · 烟蓝",shore:"#dbe7e4",sea:"#91afbf",lake:"#a6cbd1",river:"#527e98",stream:"#88a9b5"},
 };
-export type WaterStyle = {sea:boolean; inland:boolean; palette:keyof typeof hydroPalettes};
+type WaterColors = Omit<typeof hydroPalettes.estuary, "name">;
+export type WaterStyle = {sea:boolean; inland:boolean; palette:keyof typeof hydroPalettes | "custom"; customColors?: WaterColors};
+export function waterColors(style: WaterStyle): WaterColors {
+  return style.palette === "custom" ? style.customColors ?? hydroPalettes.estuary : hydroPalettes[style.palette];
+}
 type Kind = NonNullable<TerrainWaterFeature["kind"]>;
 type Shapes = Record<Kind,Path2D[]>;
 const shapes = new WeakMap<TerrainWaterFeature[], Shapes>();
@@ -48,7 +52,7 @@ function polygonMask(paths:Path2D[],w:number,h:number) {
 }
 
 // Measure graphic distance to the mapped shore. The outer edge of the crop is open.
-function shoreWash(mask:HTMLCanvasElement, palette:typeof hydroPalettes.estuary, rendered:boolean) {
+function shoreWash(mask:HTMLCanvasElement, palette:WaterColors, rendered:boolean) {
   const w=mask.width,h=mask.height,ctx=mask.getContext("2d")!;
   const img=ctx.getImageData(0,0,w,h), dist=new Float32Array(w*h);
   for(let i=0;i<dist.length;i++) dist[i]=img.data[i*4+3]<128?0:1e4;
@@ -78,7 +82,7 @@ function shoreWash(mask:HTMLCanvasElement, palette:typeof hydroPalettes.estuary,
 export function drawAtlasWater(data:TerrainBlockData,style:WaterStyle,w:number,h:number,rendered:boolean) {
   const layer=canvas(w,h),ctx=layer.getContext("2d")!;
   if(!data.waterFeatures?.length || (!style.sea && !style.inland)) return layer;
-  const p=getShapes(data.waterFeatures,data.bounds),colors=hydroPalettes[style.palette];
+  const p=getShapes(data.waterFeatures,data.bounds),colors=waterColors(style);
   if(style.sea && p.ocean.length){
     const scale=Math.min(1,640/Math.max(w,h));
     const wash=polygonMask(p.ocean,Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)));

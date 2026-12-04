@@ -1,8 +1,8 @@
 .appContainer {
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  width: 100vw;
+  height: 100dvh;
+  width: 100%;
   overflow: hidden;
   background-color: var(--bg-color);
 }
@@ -10,16 +10,25 @@
 .contentArea {
   display: flex;
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   position: relative;
 }
 
 .mainViewer {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   overflow: hidden;
   background-color: #000; /* Darker backdrop for map/canvas */
   display: flex;
   justify-content: center;
   align-items: center;
+}
+
+@media (max-width: 720px) {
+  .contentArea {
+    flex-direction: column;
+  }
 }

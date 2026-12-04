@@ -37,11 +37,15 @@ ROCKS = {
     "Coal": (501, (.22, .31, .80, .77), .68),
     "Chert": (482, (.41, .55, .83, .84), .70),
     "Gypsum": (500, (.30, .29, .74, .86), .79),
+    "Anhydrite": (587, (.31, .30, .68, .75), .80),
+    "EvaporiteMix": (604, (.37, .21, .77, .70), .78),
     "RockSalt": ("https://www.usgs.gov/media/images/salt-sodium-chlorine-0", (.08, .05, .94, .96), .54),
     "Gravel": (1787, (.14, .15, .78, .86), .91),
     "Andesite": (91, (.24, .24, .80, .80), .83),
     "Rhyolite": (376, (.25, .44, .76, .86), .82),
     "Tuff": (461, (.39, .25, .73, .69), .88),
+    "Obsidian": (413, (.31, .23, .65, .65), .55),
+    "Pumice": (415, (.32, .26, .69, .74), .91),
     "Granodiorite": (25, (.36, .32, .76, .84), .82),
     "Diorite": (35, (.31, .29, .76, .78), .82),
     "Gabbro": (452, (.36, .34, .75, .73), .83),
@@ -116,13 +120,19 @@ def derived_maps(color, roughness):
 
 def write_map(name, suffix, rgb, colorspace):
     image = bpy.data.images.new(name, SIZE, SIZE, alpha=False)
-    image.colorspace_settings.name = colorspace
+    # The source photo pixels are already encoded as sRGB. Preserve those
+    # numbers on disk, then tag the loaded image for shader sampling.
+    image.colorspace_settings.name = "Non-Color"
     rgba = np.ones((SIZE, SIZE, 4), dtype=np.float32)
     rgba[:, :, :3] = np.clip(rgb, 0, 1)
     image.pixels.foreach_set(rgba.ravel())
-    image.filepath_raw = str(MAPS / name / f"{name}_{suffix}.png")
+    file = str(MAPS / name / f"{name}_{suffix}.png")
+    image.filepath_raw = file
     image.file_format = "PNG"
     image.save()
+    bpy.data.images.remove(image)
+    image = bpy.data.images.load(file)
+    image.colorspace_settings.name = colorspace
     image.name = f"{name} · {suffix}"
     image.pack()
     return image

@@ -41,16 +41,30 @@ export const mountainRamps = {
   siberia: { name: "西伯利亚 · 林原", colors: ["#627a42", "#7f9a57", "#a1ac6e", "#b9b082", "#d6cfaa"] },
   tundra: { name: "苔原 · 寒霜", colors: ["#6c806e", "#8e9a82", "#a9ad95", "#c7c8b6", "#e6e6da"] },
 } as const;
-export type Ramp = keyof typeof mountainRamps;
-export function rampGradient(ramp: Ramp) {
-  const preset=mountainRamps[ramp];
-  const stops="stops" in preset ? preset.stops : undefined;
-  return `linear-gradient(to right, ${preset.colors.map((c,i)=>stops ? c+" "+100*stops[i]+"%" : c).join(",")})`;
+export type Ramp = keyof typeof mountainRamps | "custom";
+export type ColorRamp = { colors: readonly string[]; stops?: readonly number[] };
+export function resolveRamp(ramp: Ramp, custom?: ColorRamp): ColorRamp {
+  return ramp === "custom" ? custom ?? mountainRamps.changbai : mountainRamps[ramp];
 }
-export type AtlasMode = "atlas" | "ramp" | "raw";
-export type AtlasSettings = { water: WaterStyle; urban: UrbanStyle; ramp: Ramp; lift: number; detail: number; shade: number; landform: number; contours: boolean; azimuth: number; altitude: number; overlay: number; blend: "source-over" | "multiply" | "soft-light" | "color" | "luminosity"; soloShade: boolean; fixedRange?: [number, number] };
-export const initialAtlas: AtlasSettings = { water:{sea:true,inland:true,palette:"estuary"}, urban:initialUrban, ramp: "yaan", lift: 0.65, detail: 1, shade: 0.52, landform: .45, contours:false, altitude: 38, azimuth: 315, overlay: 0.48, blend: "color", soloShade: false };
-export const isAtlas = (mode: string): mode is AtlasMode => mode === "atlas" || mode === "ramp" || mode === "raw";
+export function rampPositions(ramp: ColorRamp) {
+  return ramp.stops ?? ramp.colors.map((_, i) => i / (ramp.colors.length - 1));
+}
+export function rampGradient(ramp: ColorRamp) {
+  const positions = rampPositions(ramp);
+  return `linear-gradient(to right in srgb, ${ramp.colors.map((color, i) => color + " " + 100 * positions[i] + "%").join(",")})`;
+}
+export type AtlasMode = "ramp" | "raw";
+export type AtlasSettings = { water: WaterStyle; urban: UrbanStyle; ramp: Ramp; customRamp?: ColorRamp & { name?: string }; lift: number; detail: number; shade: number; landform: number; contours: boolean; azimuth: number; altitude: number; overlay: number; blend: "source-over" | "multiply" | "soft-light" | "color" | "luminosity"; soloShade: boolean; fixedRange?: [number, number]; satelliteContrast: number; satelliteSaturation: number };
+export const originalSatellite = { lift: 0, detail: 1, satelliteContrast: 1, satelliteSaturation: 1 };
+export const cartographicSatellite = { ...originalSatellite, lift: .65, satelliteSaturation: .85 };
+
+export const woodlandSettings = { ramp: "changbai", blend: "luminosity", overlay: .46, shade: .54, azimuth: 315, altitude: 40, soloShade: false } as const;
+
+export const initialAtlas: AtlasSettings = {
+  water: { sea: true, inland: true, palette: "estuary" }, urban: initialUrban,
+  ...originalSatellite, ...woodlandSettings, landform: .45, contours: false,
+};
+export const isAtlas = (mode: string): mode is AtlasMode => mode === "ramp" || mode === "raw";
 
 export function atlasCanvas(width: number, height: number) {
   const c = document.createElement("canvas");
@@ -61,10 +75,9 @@ export function atlasCanvas(width: number, height: number) {
 
 const clamp01 = (n: number) => Math.max(0, Math.min(1, n));
 
-function rampTable(ramp: Ramp) {
-  const preset = mountainRamps[ramp];
+function rampTable(preset: ColorRamp) {
   const rgb = preset.colors.map(hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)));
-  const stops = "stops" in preset ? preset.stops : rgb.map((_,k)=>k/(rgb.length-1));
+  const stops = rampPositions(preset);
   return Array.from({ length: 256 }, (_, i) => {
     const t = i/255;
     let a=0;
@@ -80,7 +93,7 @@ function demLayers(data: TerrainBlockData, settings: AtlasSettings) {
   const h = z.length, w = z[0].length;
   const extent = demExtentMeters(data.bounds);
   const [low, high] = settings.fixedRange ?? [grid.minElevation, grid.maxElevation];
-  const table = rampTable(settings.ramp);
+  const table = rampTable(resolveRamp(settings.ramp, settings.customRamp));
   const color = atlasCanvas(w, h), shade = atlasCanvas(w, h);
   const cc = color.getContext("2d")!, sc = shade.getContext("2d")!;
   const ci = cc.createImageData(w,h), si = sc.createImageData(w,h);
@@ -140,9 +153,29 @@ function gradeSatellite(plate: HTMLCanvasElement, settings: AtlasSettings) {
     const y=lum(px,i), local=lum(blurred,i);
     const v=clamp01((local+(y-local)*settings.detail)/255);
     const target=255*(v+lift*Math.sqrt(v)*(1-v)*2);
-    for(let k=0;k<3;k++) px[i+k]=target+(px[i+k]-y)*.84;
+    for(let k=0;k<3;k++) px[i+k]=target+(px[i+k]-y);
   }
   ctx.putImageData(image,0,0);
+}
+
+function adjustSatellite(plate: HTMLCanvasElement, contrast: number, saturation: number) {
+  if (contrast === 1 && saturation === 1) return;
+  const context = plate.getContext("2d")!;
+  const image = context.getImageData(0, 0, plate.width, plate.height);
+  const pixels = image.data;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const lightness = pixels[i] * .2126 + pixels[i + 1] * .7152 + pixels[i + 2] * .0722;
+    for (let channel = 0; channel < 3; channel++) {
+      const adjusted = lightness + (pixels[i + channel] - lightness) * saturation;
+      pixels[i + channel] = 128 + (adjusted - 128) * contrast;
+    }
+  }
+  context.putImageData(image, 0, 0);
+}
+
+export function applySatelliteColor(plate: HTMLCanvasElement, settings: AtlasSettings) {
+  if (settings.lift !== 0 || settings.detail !== 1) gradeSatellite(plate, settings);
+  adjustSatellite(plate, settings.satelliteContrast, settings.satelliteSaturation);
 }
 
 export function composeAtlas(data: TerrainBlockData, settings: AtlasSettings, mode: AtlasMode,
@@ -152,6 +185,7 @@ export function composeAtlas(data: TerrainBlockData, settings: AtlasSettings, mo
     ? drawUrbanLayers(urbanData, settings.urban, width, height)
     : { roads: shadow, buildings: shadow };
   const b = base.getContext("2d")!;
+  if (projected) applySatelliteColor(projected, settings);
   if (mode === "raw" && projected) {
     b.drawImage(projected,0,0,width,height);
     const composite = atlasCanvas(width, height);
@@ -164,14 +198,11 @@ export function composeAtlas(data: TerrainBlockData, settings: AtlasSettings, mo
     return {base,shadow,water:shadow,composite,...urban};
   }
   const {color,shade} = demLayers(data,settings);
-  if (projected && (mode === "atlas" || settings.overlay > 0)) gradeSatellite(projected,settings);
-  const under = mode === "atlas" && projected ? projected : color;
-  const over = mode === "atlas" ? color : projected;
-  b.drawImage(under,0,0,width,height);
-  if (over && settings.overlay > 0) {
+  b.drawImage(color,0,0,width,height);
+  if (projected && settings.overlay > 0) {
     b.globalAlpha = settings.overlay;
     b.globalCompositeOperation = settings.blend;
-    b.drawImage(over,0,0,width,height);
+    b.drawImage(projected,0,0,width,height);
   }
   b.globalCompositeOperation="source-over"; b.globalAlpha=1;
   if (settings.contours) drawAtlasContours(b,data);

@@ -1,17 +1,18 @@
 import type { TerrainBlockData } from "../components/TerrainBlock3D";
-import { demElevationRange, minimumDemReliefMeters } from "./dem-processing";
+import { demElevationRange, demExtentMeters, minimumDemReliefMeters } from "./dem-processing";
 
 type Grid = Pick<TerrainBlockData, "elevations" | "validDemSamples" | "minElevation" | "maxElevation">;
 export const surfaceGrids = new WeakMap<TerrainBlockData, Grid>();
 
 // The relief texture samples native Terrain-RGB pixels independently of the interactive mesh.
-export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source: "mapbox" | "terrarium" | "taishan" | "zhuhai" | "kowloon", signal: AbortSignal, token?: string): Promise<Grid> {
+export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source: "mapbox" | "terrarium" | "taishan" | "zhuhai" | "kowloon", signal: AbortSignal, token?: string, coarserLevels = 0): Promise<Grid> {
   const {west,east,north,south} = bounds;
   if (north > 85.05 || south < -85.05 || east <= west || north <= south) throw Error("DEM 范围不可用");
   const merc = (lat: number) => (1 - Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2;
   // Use the finest source level whose selected footprint fits the texture budget.
   let zoom = 15;
   while (zoom > 0 && Math.max((east-west)/360,merc(south)-merc(north))*256*2**zoom > 1380) zoom--;
+  zoom = Math.max(0, zoom - coarserLevels);
   const tiles = 2**zoom, size = 256*tiles;
   const x0 = (west+180)/360*size-.5, x1 = (east+180)/360*size-.5;
   const y0 = merc(north)*size-.5, y1 = merc(south)*size-.5;
@@ -80,6 +81,21 @@ export function sampleMesh(grid: Grid, rows: number, cols: number) {
   });
 }
 
+function hasDeepPixelPits(grid: Grid, bounds: TerrainBlockData["bounds"]) {
+  if (grid.minElevation > -250) return false;
+  const { elevations } = grid;
+  const rows = elevations.length, cols = elevations[0].length;
+  const { width, depth } = demExtentMeters(bounds);
+  const xJump = Math.max(250, 8 * width / (cols - 1));
+  const yJump = Math.max(250, 8 * depth / (rows - 1));
+  // A narrow downward spike with a rebound on both sides warrants retrying the
+  // original source at a coarser level. Broad bathymetric relief is preserved.
+  return elevations.some((row, y) => row.some((height, x) => height < -250 && (
+    (x >= 2 && x + 2 < cols && Math.min(row[x - 2], row[x + 2]) - height > xJump) ||
+    (y >= 2 && y + 2 < rows && Math.min(elevations[y - 2][x], elevations[y + 2][x]) - height > yJump)
+  )));
+}
+
 export async function getSelectionDem(bounds: TerrainBlockData["bounds"], rows: number, cols: number, token?: string) {
   const sources = [
     ...(token ? [{ kind: "mapbox", label: "Mapbox Terrain-RGB", timeout: 10000 } as const] : []),
@@ -87,12 +103,18 @@ export async function getSelectionDem(bounds: TerrainBlockData["bounds"], rows: 
   ];
   for (const source of sources) {
     try {
-      const grid = await loadSurfaceDem(bounds, source.kind, AbortSignal.timeout(source.timeout), token);
-      const elevations = sampleMesh(grid, rows, cols);
-      const stats = demElevationRange(elevations);
-      if (Number.isFinite(grid.minElevation) && Number.isFinite(grid.maxElevation) &&
-          stats && stats.relief >= minimumDemReliefMeters) {
-        return { grid, elevations, stats, source: source.label };
+      const signal = AbortSignal.timeout(source.timeout);
+      for (const coarserLevels of [0, 1, 2]) {
+        const grid = await loadSurfaceDem(bounds, source.kind, signal, token, coarserLevels);
+        if (hasDeepPixelPits(grid, bounds)) continue;
+        const elevations = sampleMesh(grid, rows, cols);
+        const stats = demElevationRange(elevations);
+        if (Number.isFinite(grid.minElevation) && Number.isFinite(grid.maxElevation) &&
+            stats && stats.relief >= minimumDemReliefMeters) {
+          const label = coarserLevels ? `${source.label}（原瓦片有高程异常，已回退至较低分辨率）` : source.label;
+          return { grid, elevations, stats, source: label };
+        }
+        break;
       }
     } catch { /* Retry with the next complete elevation source. */ }
   }

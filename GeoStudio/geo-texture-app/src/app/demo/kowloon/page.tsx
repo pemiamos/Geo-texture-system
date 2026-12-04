@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import TerrainBlock3D, { type TerrainBlockData } from "@/components/TerrainBlock3D";
 import { demSampling } from "@/lib/dem-processing";
+import { demoSectionLayers } from "@/lib/section-volume";
 import { loadSelectionVectors, waterCredit } from "@/lib/hydro-data";
 import { loadSurfaceDem, sampleMesh, surfaceGrids } from "@/lib/surface-dem";
 
@@ -23,7 +24,7 @@ export default function Kowloon() {
           bounds, waterFeatures: water, waterSource: waterCredit, urban,
           elevations: sampleMesh(grid, rows, cols), minElevation: grid.minElevation, maxElevation: grid.maxElevation,
           demAttribution: "Mapzen Terrain Tiles · Kowloon East", geologyEvidence: "unavailable",
-          layers: [{ name: "九龙东 · 侧壁厚度示意", color: "#948979", rockBasis: "schematic" }],
+          layers: [...demoSectionLayers],
         };
         surfaceGrids.set(data, grid);
         setBlock(data);
