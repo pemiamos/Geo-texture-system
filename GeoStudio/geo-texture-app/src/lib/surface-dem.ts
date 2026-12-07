@@ -96,27 +96,36 @@ function hasDeepPixelPits(grid: Grid, bounds: TerrainBlockData["bounds"]) {
   )));
 }
 
-export async function getSelectionDem(bounds: TerrainBlockData["bounds"], rows: number, cols: number, token?: string) {
+export async function getSelectionDem(bounds: TerrainBlockData["bounds"], rows: number, cols: number, token?: string,
+  options?: { signal?: AbortSignal; allowFlat?: boolean; retryCoarserOnError?: boolean }) {
   const sources = [
     ...(token ? [{ kind: "mapbox", label: "Mapbox Terrain-RGB", timeout: 10000 } as const] : []),
     { kind: "terrarium", label: "Mapzen Terrain Tiles", timeout: 16000 } as const,
   ];
   for (const source of sources) {
-    try {
-      const signal = AbortSignal.timeout(source.timeout);
-      for (const coarserLevels of [0, 1, 2]) {
+    options?.signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(source.timeout);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    let tileReadFailed = false;
+    for (const coarserLevels of [0, 1, 2]) {
+      try {
         const grid = await loadSurfaceDem(bounds, source.kind, signal, token, coarserLevels);
         if (hasDeepPixelPits(grid, bounds)) continue;
         const elevations = sampleMesh(grid, rows, cols);
         const stats = demElevationRange(elevations);
         if (Number.isFinite(grid.minElevation) && Number.isFinite(grid.maxElevation) &&
-            stats && stats.relief >= minimumDemReliefMeters) {
-          const label = coarserLevels ? `${source.label}（原瓦片有高程异常，已回退至较低分辨率）` : source.label;
+            stats && (options?.allowFlat || stats.relief >= minimumDemReliefMeters)) {
+          const reason = tileReadFailed ? "原瓦片缺失或未能读取" : "原瓦片有高程异常";
+          const label = coarserLevels ? `${source.label}（${reason}，已回退至较低分辨率）` : source.label;
           return { grid, elevations, stats, source: label };
         }
         break;
+      } catch {
+        options?.signal?.throwIfAborted();
+        if (!options?.retryCoarserOnError || signal.aborted) break;
+        tileReadFailed = true;
       }
-    } catch { /* Retry with the next complete elevation source. */ }
+    }
   }
   return undefined;
 }

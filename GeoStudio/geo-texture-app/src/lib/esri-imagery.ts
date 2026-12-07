@@ -18,6 +18,24 @@ export function normalizedMercatorYForTexture(lat: number) {
   return (1 - Math.log(Math.tan(Math.PI / 4 + (clampedLat * Math.PI) / 360)) / Math.PI) / 2;
 }
 
+export function drawSatelliteOnDemGrid(context: CanvasRenderingContext2D, image: CanvasImageSource,
+  bounds: Bounds, sourceWidth: number, sourceHeight: number) {
+  const { width, height } = context.canvas;
+  const north = normalizedMercatorYForTexture(bounds.north);
+  const south = normalizedMercatorYForTexture(bounds.south);
+  if (south <= north) {
+    context.drawImage(image, 0, 0, width, height);
+    return;
+  }
+  let top = 0;
+  for (let row = 0; row < height; row++) {
+    const latitude = bounds.north - (bounds.north - bounds.south) * (row + 1) / height;
+    const bottom = Math.min(sourceHeight, Math.max(0, (normalizedMercatorYForTexture(latitude) - north) * sourceHeight / (south - north)));
+    context.drawImage(image, 0, top, sourceWidth, bottom - top, 0, row, width, 1);
+    top = bottom;
+  }
+}
+
 async function forEachTile<T>(items: readonly T[], signal: AbortSignal, process: (item: T) => Promise<void>) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(items.length, concurrentTiles) }, async () => {
@@ -43,6 +61,7 @@ async function downloadTile(zoom: number, { x, y }: Tile, signal: AbortSignal, r
 
 export async function buildEsriImagery(bounds: Bounds, size: { width: number; height: number }, options: {
   maxZoom: number;
+  minZoom?: number;
   signal?: AbortSignal;
   report?: (progress: ImageryTileProgress) => void;
 }) {
@@ -51,7 +70,7 @@ export async function buildEsriImagery(bounds: Bounds, size: { width: number; he
   const north = normalizedMercatorYForTexture(bounds.north);
   const south = normalizedMercatorYForTexture(bounds.south);
   const scale = Math.max(size.width / Math.max(east - west, .000001), size.height / Math.max(south - north, .000001));
-  const zoom = Math.max(8, Math.min(options.maxZoom, Math.ceil(Math.log2(scale / tileSize))));
+  const zoom = Math.max(options.minZoom ?? 8, Math.min(options.maxZoom, Math.ceil(Math.log2(scale / tileSize))));
   const span = 2 ** zoom;
   const minX = Math.floor(west * span);
   const maxX = Math.ceil(east * span) - 1;

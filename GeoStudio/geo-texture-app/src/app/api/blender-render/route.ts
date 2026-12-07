@@ -4,7 +4,8 @@ import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { getSectionThickness } from "../../../lib/section-thickness";
-import { bedrockDepthSource, createSectionVolume, isBedrockDepthGrid, isSectionGround, sampleSectionGround, sampleSectionSides, sectionContactMode } from "../../../lib/section-volume";
+import { bedrockDepthSource, createSectionVolume, isBedrockDepthGrid, isSectionGround, sampleFootprintSides, sampleSectionGround, sampleSectionSides, sectionContactMode } from "../../../lib/section-volume";
+import { buildTerrainCut, isTerrainFootprint, terrainGridHeight } from "../../../lib/terrain-footprint";
 import { blenderDemMaxSide, demElevationRange, minimumDemReliefMeters } from "../../../lib/dem-processing";
 import { isRockMaterialId, rockMaterialForLayer, rockTextureOffset } from "../../../lib/rock-materials";
 import type { UrbanMesh } from "../../../lib/urban-render";
@@ -143,7 +144,18 @@ export async function POST(req: Request) {
     const canUseBedrockDepth = contactMode === "inferred" || contactMode === "schematic";
     const bedrock = canUseBedrockDepth && isBedrockDepthGrid(job.sectionBedrock) ? job.sectionBedrock : undefined;
     const volume = createSectionVolume(dimensions, section.fractions, contactMode, ground, bedrock);
-    const sectionColumns = sampleSectionSides(grid, volume).flatMap(side => side.slice(0, -1).map(point => point.heights));
+    let cut: ReturnType<typeof buildTerrainCut> | undefined;
+    if (job.footprint !== undefined) {
+      if (!isTerrainFootprint(job.footprint)) return message("区划边界数据有误，请重新选择区划。", 400);
+      try { cut = buildTerrainCut(job.footprint, grid.length, cols); }
+      catch { return message("区划边界无法生成闭合地块。", 422); }
+    }
+    const sectionColumns = (cut ? sampleFootprintSides(grid, volume, cut) : sampleSectionSides(grid, volume))
+      .flatMap(side => side.slice(0, -1).map(point => point.heights));
+    const footprintMesh = cut && {
+      ...cut, bottom: volume.bottom,
+      heights: cut.extra.map(point => terrainGridHeight(grid.length, cols, point, i => grid[Math.floor(i / cols)][i % cols])),
+    };
     const geologyNote = section.sourced > 0
       ? `Geology: Macrostrat regional thickness ratios (${section.sourced}/${job.layers.length} layers)${section.sourced < job.layers.length ? "; missing thicknesses shown as placeholders" : ""}`
       : `Geology: schematic thickness${section.hasColumn || job.geologyEvidence === "column"
@@ -163,6 +175,7 @@ export async function POST(req: Request) {
       [geologyNote, bedrock ? "Shallow contact: 250 m depth-to-bedrock prediction; data gaps and deep contacts schematic" : contactNote].join(" | "),
       bedrock ? bedrockDepthSource : "",
       [`Terrain mesh: ${cols}x${grid.length}`, editNote, demGrayMode ? "DEM gray relief (no satellite imagery)" : ""].filter(Boolean).join(" | "),
+      cut ? `Footprint: administrative boundary${typeof job.footprintSource === "string" ? ` · ${job.footprintSource.slice(0, 200)}` : ""}` : "",
       surfaceNote,
       (urbanMeshes.length || buildingMesh) && !demGrayMode && !surfaceNote.includes("OpenStreetMap contributors")
         ? "Urban layers: OpenFreeMap / OpenMapTiles / OpenStreetMap contributors" : "",
@@ -171,7 +184,7 @@ export async function POST(req: Request) {
       urbanMeshes.some(mesh => mesh.kind === "bridges") && !demGrayMode ? "Bridge deck heights: schematic" : "",
     ].filter(Boolean).join("\n");
     await writeFile(path.join(dir, "terrain.json"), JSON.stringify({
-      elevations: grid, dimensions, sectionColumns, layers, view: job.view, previewCamera, surfaceFile, attribution, rockTexturesEnabled, demGrayMode,
+      elevations: grid, dimensions, sectionColumns, footprintMesh, layers, view: job.view, previewCamera, surfaceFile, attribution, rockTexturesEnabled, demGrayMode,
       atlasSurface: job.atlasSurface === true && !demGrayMode,
       urbanMeshes: demGrayMode ? [] : urbanMeshes,
       buildingMeshColor: buildingMesh?.color,

@@ -1,5 +1,6 @@
 import { ShapeUtils, Vector2 } from "three";
 import { fallbackBuildingHeight, type BuildingDensity, type Point, type UrbanData } from "./urban-data";
+import type { prepareTerrainFootprint } from "./terrain-footprint";
 
 export type UrbanStyle = {
   roads: boolean;
@@ -88,7 +89,8 @@ export function packBuildingMesh(mesh: UrbanMesh) {
   };
 }
 
-export function buildUrbanMeshes(urban: UrbanData | undefined, style: UrbanStyle, elevations: number[][], land: Terrain, meters: number) {
+export function buildUrbanMeshes(urban: UrbanData | undefined, style: UrbanStyle, elevations: number[][], land: Terrain, meters: number,
+  mask?: ReturnType<typeof prepareTerrainFootprint>) {
   if (!urban) return [];
   const meshes: UrbanMesh[] = [
     { kind: "roads", color: diffuseRoads[0], positions: [], indices: [] },
@@ -136,6 +138,8 @@ export function buildUrbanMeshes(urban: UrbanData | undefined, style: UrbanStyle
           }
           if (j > 0) {
             const k = start + 2 * (j - 1);
+            if (mask && !mask.coversRing([k, k + 1, k + 3, k + 2].map((index): Point =>
+              [mesh.positions[index * 3] / land.width + .5, mesh.positions[index * 3 + 2] / land.depth + .5]))) continue;
             mesh.indices.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
           }
         }
@@ -146,6 +150,7 @@ export function buildUrbanMeshes(urban: UrbanData | undefined, style: UrbanStyle
   if (style.buildings) {
     const toModel = metersToModel * 0.7;
     for (const building of urban.buildings) {
+      if (mask && !mask.coversRing(building.rings[0]?.slice(0, -1) ?? [])) continue;
       const vectors = building.rings.map(ring => ring.slice(0, -1).map(([x, y]) => new Vector2(x, y)));
       const [outer, ...inner] = vectors;
       const roof = ShapeUtils.triangulateShape(outer, inner);

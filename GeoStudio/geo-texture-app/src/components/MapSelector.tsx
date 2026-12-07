@@ -9,6 +9,9 @@ import MapboxDraw from "@mapbox/mapbox-gl-draw";
 import "@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css";
 import * as d3 from "d3";
 import type { Feature, Polygon } from "geojson";
+import AdminAreaPanel from "./AdminAreaPanel";
+import type { AdminArea } from "../lib/admin-boundaries";
+import { buildTerrainCut, isTerrainFootprint, normalizeTerrainFootprint, type TerrainFootprint } from "../lib/terrain-footprint";
 import { getThicknessRange } from "../lib/section-thickness";
 import { loadSelectionVectors, waterCredit } from "../lib/hydro-data";
 import { getSelectionDem, surfaceGrids } from "../lib/surface-dem";
@@ -531,6 +534,7 @@ async function fetchOsmWaterFeatures(bounds: TerrainBlockData["bounds"]): Promis
 }
 
 export default function MapSelector() {
+  const [adminOpen, setAdminOpen] = useState(false);
   const [isDrawing, setIsDrawing] = useState(false);
   const [isSelectingBlock, setIsSelectingBlock] = useState(false);
   const [hasDrawnLine, setHasDrawnLine] = useState(false);
@@ -839,9 +843,8 @@ export default function MapSelector() {
     };
   }, []);
 
-  const buildTerrainBlock = useCallback(async (start: mapboxgl.LngLat, end: mapboxgl.LngLat) => {
-    if (!map.current) return;
-
+  const buildTerrainBlock = useCallback(async (start: mapboxgl.LngLat, end: mapboxgl.LngLat,
+    admin?: { footprint: TerrainFootprint; source: string }) => {
     const request = ++terrainRequest.current;
     imageryRequest.current?.abort();
     const imageryController = new AbortController();
@@ -859,8 +862,17 @@ export default function MapSelector() {
     const north = Math.max(start.lat, end.lat);
     const bounds = { west, south, east, north };
     const { rows, cols } = demSampling(bounds);
+    let terrainCut: ReturnType<typeof buildTerrainCut> | undefined;
+    if (admin) {
+      try { terrainCut = buildTerrainCut(admin.footprint, rows, cols); }
+      catch (error) {
+        setTerrainError(error instanceof Error ? error.message : "区界裁切失败。");
+        setIsRenderingBlock(false);
+        return;
+      }
+    }
     const preview = Array.from({ length: rows }, (_, row) =>
-      Array.from({ length: cols }, (_, col) => mapInstance.queryTerrainElevation([
+      Array.from({ length: cols }, (_, col) => mapInstance?.queryTerrainElevation([
         west + (east - west) * col / (cols - 1), north - (north - south) * row / (rows - 1),
       ], { exaggerated: false }) ?? NaN),
     );
@@ -875,12 +887,13 @@ export default function MapSelector() {
         }),
       buildEsriImagery(bounds, getSatelliteTextureSize(bounds), {
         maxZoom: 16,
+        minZoom: admin ? 0 : undefined,
         signal: imageryController.signal,
         report: progress => {
           if (request === terrainRequest.current) setImageryProgress(progress);
         },
       }).catch(() => undefined),
-      getSelectionDem(bounds, rows, cols, token),
+      getSelectionDem(bounds, rows, cols, token, admin ? { retryCoarserOnError: true } : undefined),
     ]);
     if (request !== terrainRequest.current) return;
 
@@ -933,6 +946,9 @@ export default function MapSelector() {
       elevations,
       demAttribution: `DEM: ${demResult?.source ?? "Mapbox 预览瓦片"} · ${demSamplingLabel(bounds, rows, cols)}`,
       bounds,
+      footprint: admin?.footprint,
+      footprintSource: admin?.source,
+      terrainCut,
       minElevation: stats.minElevation,
       maxElevation: stats.maxElevation,
       ...geology,
@@ -951,6 +967,21 @@ export default function MapSelector() {
     setReturnToMap(false);
     setIsRenderingBlock(false);
   }, [inferTerrainLayers]);
+
+  const buildAdminTerrainBlock = useCallback((area: AdminArea) => {
+    if (area.geometry.type === "Point") return;
+    const { west, south, east, north } = area.bounds;
+    const footprint = normalizeTerrainFootprint(area.geometry, area.bounds);
+    if (!isTerrainFootprint(footprint)) throw Error("区界过于复杂或坐标有误，可分区后再生成地块。");
+    const start = new mapboxgl.LngLat(west, south);
+    const end = new mapboxgl.LngLat(east, north);
+    setIsDrawing(false);
+    setIsSelectingBlock(false);
+    ensureSelectionLayers();
+    const selection = map.current?.getSource(selectionSourceId) as mapboxgl.GeoJSONSource | undefined;
+    selection?.setData({ type: "Feature", geometry: area.geometry, properties: {} });
+    void buildTerrainBlock(start, end, { footprint, source: [area.source, area.sourceLicense].filter(Boolean).join(" · ") });
+  }, [buildTerrainBlock, ensureSelectionLayers]);
 
   useEffect(() => {
     if (!map.current) return;
@@ -1266,6 +1297,7 @@ export default function MapSelector() {
               aria-pressed={isDrawing}
               className={`${styles.controlBtn} ${isDrawing ? styles.active : ""}`}
               onClick={() => {
+                setAdminOpen(false);
                 setIsSelectingBlock(false);
                 setIsDrawing(!isDrawing);
                 if (!isDrawing) setHasDrawnLine(false);
@@ -1278,12 +1310,20 @@ export default function MapSelector() {
               aria-pressed={isSelectingBlock}
               className={`${styles.controlBtn} ${isSelectingBlock ? styles.active : ""}`}
               onClick={() => {
+                setAdminOpen(false);
                 setIsDrawing(false);
                 setIsSelectingBlock(!isSelectingBlock);
               }}
             >
               <Square size={16} /> 框选 3D 地块
             </button>
+            <button type="button" aria-expanded={adminOpen} aria-controls="admin-area-panel"
+              className={`${styles.controlBtn} ${adminOpen ? styles.active : ""}`}
+              onClick={() => {
+                setIsDrawing(false);
+                setIsSelectingBlock(false);
+                setAdminOpen(!adminOpen);
+              }}>按行政区选</button>
             <button
               type="button"
               aria-pressed={showContours}
@@ -1326,6 +1366,8 @@ export default function MapSelector() {
 
         {/* Actual Map Container */}
         <div ref={mapContainer} style={{ width: "100%", height: "100%" }} />
+        <AdminAreaPanel open={adminOpen} mapRef={map} onClose={() => setAdminOpen(false)}
+          onCreateTerrainBlock={buildAdminTerrainBlock} creatingTerrainBlock={isRenderingBlock} />
       </div>
       </div>
 

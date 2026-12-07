@@ -12,33 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rock_layers import SECTION_MATERIAL, rock_material
 
 
-def create_block(job):
-    grid = job["elevations"]
-    rows, cols = len(grid), len(grid[0])
-    width, depth, scale = (job["dimensions"][k] for k in ("width", "depth", "elevationScale"))
-    low = job["dimensions"].get("baseElevation", min(min(row) for row in grid))
-    verts = [(width * (j / (cols - 1) - .5), depth * (.5 - i / (rows - 1)), (z - low) * scale)
-             for i, row in enumerate(grid) for j, z in enumerate(row)]
-    faces = []
-    for i in range(rows - 1):
-        for j in range(cols - 1):
-            k = i * cols + j
-            faces.extend(((k, k + cols, k + 1), (k + 1, k + cols, k + cols + 1)))
-    top_count = len(faces)
-    rim = (list(range(cols)) + [i * cols + cols - 1 for i in range(1, rows)]
-           + list(range(rows * cols - 2, (rows - 1) * cols - 1, -1))
-           + [i * cols for i in range(rows - 2, 0, -1)])
-    layers = job["layers"]
-    columns = job["sectionColumns"]
+def append_section_wall(verts, faces, rim, columns, layers, side_materials, side_uvs):
     points = len(rim)
     tile_size = SECTION_MATERIAL["tileSize"]
-    perimeter = 2 * (width + depth)
-    repeats = max(1, math.floor(perimeter / tile_size + .5))
     rim_xy = np.array([verts[k][:2] for k in rim + rim[:1]])
     distance = np.linalg.norm(np.diff(rim_xy, axis=0), axis=1)
+    perimeter = distance.sum()
+    repeats = max(1, math.floor(perimeter / tile_size + .5))
     texture_u = np.concatenate(([0.0], np.cumsum(distance))) / perimeter * repeats
-    side_materials = []
-    side_uvs = []
     upper = rim
     for layer in range(len(layers)):
         lower = []
@@ -61,7 +42,53 @@ def create_block(job):
                 side_materials.append(layer)
                 side_uvs.extend((u, verts[index][2] / tile_size) for index, u in corners)
         upper = lower
-    faces.append(tuple(upper))
+    return upper
+
+
+def create_block(job):
+    grid = job["elevations"]
+    rows, cols = len(grid), len(grid[0])
+    width, depth, scale = (job["dimensions"][k] for k in ("width", "depth", "elevationScale"))
+    low = job["dimensions"].get("baseElevation", min(min(row) for row in grid))
+    verts = [(width * (j / (cols - 1) - .5), depth * (.5 - i / (rows - 1)), (z - low) * scale)
+             for i, row in enumerate(grid) for j, z in enumerate(row)]
+    cut = job.get("footprintMesh")
+    if cut:
+        verts.extend((width * (u - .5), depth * (.5 - v), (z - low) * scale)
+                     for (u, v), z in zip(cut["extra"], cut["heights"]))
+        faces = list(zip(cut["indices"][::3], cut["indices"][1::3], cut["indices"][2::3]))
+        rims = cut["rims"]
+    else:
+        faces = []
+        for i in range(rows - 1):
+            for j in range(cols - 1):
+                k = i * cols + j
+                faces.extend(((k, k + cols, k + 1), (k + 1, k + cols, k + cols + 1)))
+        rims = [list(range(cols)) + [i * cols + cols - 1 for i in range(1, rows)]
+                + list(range(rows * cols - 2, (rows - 1) * cols - 1, -1))
+                + [i * cols for i in range(rows - 2, 0, -1)]]
+    top_count = len(faces)
+    layers = job["layers"]
+    columns = job["sectionColumns"]
+    side_materials = []
+    side_uvs = []
+    bottom_vertices = {}
+    start = 0
+    for rim in rims:
+        end = start + len(rim)
+        bottom_rim = append_section_wall(verts, faces, rim, columns[start:end], layers, side_materials, side_uvs)
+        bottom_vertices.update(zip(rim, bottom_rim))
+        start = end
+    if cut:
+        def bottom_index(index):
+            if index not in bottom_vertices:
+                bottom_vertices[index] = len(verts)
+                verts.append((*verts[index][:2], cut["bottom"]))
+            return bottom_vertices[index]
+
+        faces.extend((bottom_index(a), bottom_index(c), bottom_index(b)) for a, b, c in faces[:top_count])
+    else:
+        faces.append(tuple(bottom_rim))
     mesh = bpy.data.meshes.new("Sampled terrain")
     mesh.from_pydata(verts, [], faces)
     mesh.update()
@@ -100,16 +127,21 @@ def create_block(job):
     uv = mesh.uv_layers.new(name="SurfaceUV")
     material_indices = np.empty(len(mesh.polygons), dtype=np.intc)
     material_indices[:top_count] = len(layers)
-    material_indices[top_count:-1] = side_materials
-    material_indices[-1] = len(layers) - 1
+    side_end = top_count + len(side_materials)
+    material_indices[top_count:side_end] = side_materials
+    material_indices[side_end:] = len(layers) - 1
     mesh.polygons.foreach_set("material_index", material_indices)
     mesh.polygons.foreach_set("use_smooth", material_indices == len(layers))
     loop_vertices = np.empty(len(mesh.loops), dtype=np.intc)
     mesh.loops.foreach_get("vertex_index", loop_vertices)
     top_vertices = loop_vertices[:3 * top_count]
     uv_coordinates = np.zeros((len(mesh.loops), 2), dtype=np.float32)
-    uv_coordinates[:len(top_vertices), 0] = (top_vertices % cols) / (cols - 1)
-    uv_coordinates[:len(top_vertices), 1] = 1 - (top_vertices // cols) / (rows - 1)
+    if cut:
+        top_xy = np.asarray(verts, dtype=np.float32)[top_vertices, :2]
+        uv_coordinates[:len(top_vertices), :2] = top_xy / (width, depth) + .5
+    else:
+        uv_coordinates[:len(top_vertices), 0] = (top_vertices % cols) / (cols - 1)
+        uv_coordinates[:len(top_vertices), 1] = 1 - (top_vertices // cols) / (rows - 1)
     uv.data.foreach_set("uv", uv_coordinates.ravel())
     rock_uv = mesh.uv_layers.new(name="RockUV", do_init=False)
     mesh.uv_layers["SurfaceUV"].active_render = True

@@ -7,7 +7,8 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Geometry } from "geojson";
 import { contours } from "d3";
 import sectionMaterial from "../config/section-material.json";
-import { bedrockDepthSourceUrl, createSectionVolume, isBedrockDepthGrid, sampleSectionGround, sampleSectionSides, sectionContactMode, type SectionDimensions } from "../lib/section-volume";
+import { bedrockDepthSourceUrl, createSectionVolume, isBedrockDepthGrid, sampleFootprintSides, sampleSectionGround, sampleSectionSides, sectionContactMode, type SectionDimensions } from "../lib/section-volume";
+import { prepareTerrainFootprint, terrainGridHeight, type TerrainCut, type TerrainFootprint } from "../lib/terrain-footprint";
 import { getSectionThickness, type ThicknessRange } from "../lib/section-thickness";
 import { rockMapTypes, rockMapUrl, rockMaterialForLayer, rockMaterials, rockMaterialSource, rockTextureOffset, type RockMaterialId } from "../lib/rock-materials";
 import { taishanRegionalSource } from "../lib/geology-sources";
@@ -15,7 +16,7 @@ import { adjustedDemSample, blenderDemMaxSide, demBrushTrend, demElevationRange,
   paintDemBrushSegment, processDemStroke, type DemAdjustment, type DemBrushExtent, type DemBrushSegment,
   type DemBrushPoint } from "../lib/dem-processing";
 import { sampleMesh, surfaceGrids } from "../lib/surface-dem";
-import { buildEsriImagery, normalizedMercatorYForTexture, type ImageryTileProgress } from "../lib/esri-imagery";
+import { buildEsriImagery, drawSatelliteOnDemGrid, normalizedMercatorYForTexture, type ImageryTileProgress } from "../lib/esri-imagery";
 import { hydroPalettes, waterColors, meanSeaSurface, type WaterStyle } from "../lib/atlas-water";
 import { loadBuildingCoverage, type Settlement } from "../lib/hydro-data";
 import { buildingsAtDensity, type BuildingDensity, type UrbanData } from "../lib/urban-data";
@@ -53,6 +54,9 @@ export interface TerrainWaterFeature {
 
 export interface TerrainBlockData {
   elevations: number[][];
+  footprint?: TerrainFootprint;
+  footprintSource?: string;
+  terrainCut?: TerrainCut;
   validDemSamples?: boolean[][];
   demAttribution?: string;
   bounds: {
@@ -280,19 +284,7 @@ function brushOutlinePath(
     const angle = i / steps * 2 * Math.PI;
     const u = clamp(point.u + Math.cos(angle) * radius / width, 0, 1);
     const v = clamp(point.v + Math.sin(angle) * radius / depth, 0, 1);
-    const gx = u * (cols - 1);
-    const gy = v * (rows - 1);
-    const col = Math.min(Math.floor(gx), cols - 2);
-    const row = Math.min(Math.floor(gy), rows - 2);
-    const x = gx - col;
-    const z = gy - row;
-    const a = row * cols + col;
-    const northEast = positions.getY(a + 1);
-    const southWest = positions.getY(a + cols);
-    // Match the diagonal used by the rendered terrain triangles.
-    const y = x + z <= 1
-      ? positions.getY(a) * (1 - x - z) + northEast * x + southWest * z
-      : positions.getY(a + cols + 1) * (x + z - 1) + northEast * (1 - z) + southWest * (1 - x);
+    const y = terrainGridHeight(rows, cols, [u, v], index => positions.getY(index));
     projected.set((u - .5) * width, y, (v - .5) * depth).project(camera);
     outline.push(`${((projected.x + 1) * rect.width / 2).toFixed(1)},${((1 - projected.y) * rect.height / 2).toFixed(1)}`);
   }
@@ -653,29 +645,6 @@ function projectLngLatToTexture(
     x: xRatio * width,
     y: yRatio * height,
   };
-}
-
-function drawSatelliteOnDemGrid(
-  context: CanvasRenderingContext2D, image: CanvasImageSource,
-  bounds: TerrainBlockData["bounds"], sourceWidth: number, sourceHeight: number,
-) {
-  const { width, height } = context.canvas;
-  const north = normalizedMercatorYForTexture(bounds.north);
-  const south = normalizedMercatorYForTexture(bounds.south);
-  if (south <= north) {
-    context.drawImage(image, 0, 0, width, height);
-    return;
-  }
-  const sourceRow = (row: number) => {
-    const latitude = bounds.north - (bounds.north - bounds.south) * row / height;
-    return clamp((normalizedMercatorYForTexture(latitude) - north) * sourceHeight / (south - north), 0, sourceHeight);
-  };
-  let top = 0;
-  for (let row = 0; row < height; row++) {
-    const bottom = sourceRow(row + 1);
-    context.drawImage(image, 0, top, sourceWidth, bottom - top, 0, row, width, 1);
-    top = bottom;
-  }
 }
 
 function drawLineStringToTexture(
@@ -1402,29 +1371,25 @@ function buildTerrainGeometry(data: TerrainBlockData, dimensions: TerrainDimensi
   const mid = new THREE.Color("#8fb752");
   const high = new THREE.Color("#3d4650");
 
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const x = (col / (cols - 1) - 0.5) * dimensions.width;
-      const z = (row / (rows - 1) - 0.5) * dimensions.depth;
-      const y = normalizedElevation(dimensions, data.elevations[row][col]);
-      const t = elevationRatio(data, data.elevations[row][col]);
-      const color = t < 0.58
-        ? low.clone().lerp(mid, t / 0.58)
-        : mid.clone().lerp(high, (t - 0.58) / 0.42);
-
-      positions.push(x, y, z);
-      colors.push(color.r, color.g, color.b);
-      uvs.push(col / (cols - 1), 1 - row / (rows - 1));
-    }
+  const addVertex = (u: number, v: number, elevation: number) => {
+    positions.push((u - .5) * dimensions.width, normalizedElevation(dimensions, elevation), (v - .5) * dimensions.depth);
+    const t = elevationRatio(data, elevation);
+    const color = t < .58 ? low.clone().lerp(mid, t / .58) : mid.clone().lerp(high, (t - .58) / .42);
+    colors.push(color.r, color.g, color.b);
+    uvs.push(u, 1 - v);
+  };
+  for (let row = 0; row < rows; row++) for (let col = 0; col < cols; col++) {
+    addVertex(col / (cols - 1), row / (rows - 1), data.elevations[row][col]);
   }
-
-  for (let row = 0; row < rows - 1; row++) {
-    for (let col = 0; col < cols - 1; col++) {
+  if (data.terrainCut) {
+    const height = (index: number) => data.elevations[Math.floor(index / cols)][index % cols];
+    for (const point of data.terrainCut.extra) addVertex(...point, terrainGridHeight(rows, cols, point, height));
+  } else {
+    for (let row = 0; row < rows - 1; row++) for (let col = 0; col < cols - 1; col++) {
       const a = row * cols + col;
       const b = a + 1;
       const c = a + cols;
-      const d = c + 1;
-      indices.push(a, c, b, b, c, d);
+      indices.push(a, c, b, b, c, c + 1);
     }
   }
 
@@ -1432,28 +1397,35 @@ function buildTerrainGeometry(data: TerrainBlockData, dimensions: TerrainDimensi
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
   geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-  geometry.setIndex(indices);
+  geometry.setIndex(data.terrainCut?.indices ?? indices);
   geometry.computeVertexNormals();
   return geometry;
 }
 
-function buildLayerSideGeometry(sides: ReturnType<typeof sampleSectionSides>, layerIndex: number, dimensions: TerrainDimensions, [offsetU, offsetV]: [number, number]) {
+function buildLayerSideGeometry(sides: ReturnType<typeof sampleSectionSides>, layerIndex: number, dimensions: TerrainDimensions,
+  [offsetU, offsetV]: [number, number], closedRings: boolean) {
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
-  const perimeter = 2 * (dimensions.width + dimensions.depth);
-  const repeats = Math.max(1, Math.round(perimeter / sectionMaterial.tileSize));
+  const rectangularPerimeter = 2 * (dimensions.width + dimensions.depth);
   let distance = 0;
 
   sides.forEach((points, side) => {
     const base = positions.length / 3;
-    const extent = side % 2 === 0 ? dimensions.width : dimensions.depth;
+    const along = [0];
+    for (let i = 1; i < points.length; i++) {
+      along.push(along[i - 1] + Math.hypot((points[i].u - points[i - 1].u) * dimensions.width,
+        (points[i].v - points[i - 1].v) * dimensions.depth));
+    }
+    const extent = closedRings ? along[along.length - 1] : side % 2 === 0 ? dimensions.width : dimensions.depth;
+    const perimeter = closedRings ? extent : rectangularPerimeter;
+    const repeats = Math.max(1, Math.round(perimeter / sectionMaterial.tileSize));
     points.forEach(({ u, v, heights }, index) => {
       const x = (u - .5) * dimensions.width;
       const z = (v - .5) * dimensions.depth;
       const topY = heights[layerIndex];
       const bottomY = heights[layerIndex + 1];
-      const textureU = (distance + index / (points.length - 1) * extent) / perimeter * repeats + offsetU;
+      const textureU = ((closedRings ? along[index] : distance + index / (points.length - 1) * extent) / perimeter) * repeats + offsetU;
       positions.push(x, topY, z, x, bottomY, z);
       uvs.push(textureU, topY / sectionMaterial.tileSize + offsetV, textureU, bottomY / sectionMaterial.tileSize + offsetV);
     });
@@ -1476,6 +1448,22 @@ function buildLayerSideGeometry(sides: ReturnType<typeof sampleSectionSides>, la
   return geometry;
 }
 
+function buildFootprintBottom(terrain: THREE.BufferGeometry, cut: TerrainCut, bottom: number) {
+  const positions = (terrain.attributes.position as THREE.BufferAttribute).clone();
+  for (let i = 0; i < positions.count; i++) positions.setY(i, bottom);
+  const faces = new Uint32Array(cut.indices.length);
+  for (let i = 0; i < faces.length; i += 3) {
+    faces[i] = cut.indices[i];
+    faces[i + 1] = cut.indices[i + 2];
+    faces[i + 2] = cut.indices[i + 1];
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", positions);
+  geometry.setIndex(new THREE.BufferAttribute(faces, 1));
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
 
 
 function formatLayerThickness(range: ThicknessRange | undefined, value: number | undefined) {
@@ -1490,6 +1478,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   const [edits, setEdits] = useState<{ source: TerrainBlockData; history: TerrainBlockData[] }>();
   const history = edits?.source === originalData ? edits.history : undefined;
   const data = history?.at(-1) ?? originalData;
+  const footprintMask = useMemo(() => data.footprint ? prepareTerrainFootprint(data.footprint) : undefined, [data.footprint]);
 
   const [viewAngles, setViewAngles] = useState({ azimuth: 145, altitude: 30 });
   const sectionThickness = getSectionThickness(data.layers);
@@ -1783,7 +1772,8 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       const cols = elevations[0].length;
       const meshLabel = `${cols} × ${rows} · 约 ${Math.round(spacing.width / (cols - 1))} × ${Math.round(spacing.depth / (rows - 1))} 米/格`;
       const dimensions = getTerrainDimensions(model, verticalExaggeration, modelReference);
-      const objects = showUrban ? buildUrbanMeshes(visibleUrban, urban, elevations, dimensions, Math.max(spacing.width, spacing.depth)) : [];
+      const objects = showUrban ? buildUrbanMeshes(visibleUrban, urban, elevations, dimensions,
+        Math.max(spacing.width, spacing.depth), footprintMask) : [];
       const buildingMesh = objects.find(object => object.kind === "buildings");
       const roadMeshes = objects.filter(object => object.kind !== "buildings").map(object => ({
         ...object, positions: object.positions.map(value => Math.round(value * 1e5) / 1e5),
@@ -1834,7 +1824,8 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       const response = await fetch("/api/blender-render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ elevations, layers: data.layers, rockTexturesEnabled,
+        body: JSON.stringify({ elevations, layers: data.layers, rockTexturesEnabled, footprint: data.footprint,
+          footprintSource: data.footprintSource,
           geologyEvidence: data.geologyEvidence,
           dimensions, sectionGround, sectionBedrock, urbanMeshes: roadMeshes,
           buildingMesh: buildingMesh && packBuildingMesh(buildingMesh),
@@ -2011,6 +2002,9 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
         stroke.previewTrend?.[row][col], data.validDemSamples);
       positions.setY(index, originalPositions.getY(index) + (height - grid[row][col]) * elevationScale);
     });
+    data.terrainCut?.extra.forEach((point, index) => {
+      positions.setY(grid.length * cols + index, terrainGridHeight(grid.length, cols, point, vertex => positions.getY(vertex)));
+    });
     positions.needsUpdate = true;
     brushNormalsDirty.current = true;
     needsDraw.current = true;
@@ -2100,7 +2094,8 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     sceneRef.current = scene;
     const dimensions = getTerrainDimensions(model, verticalExaggeration, modelReference);
     const sectionVolume = createSectionVolume(dimensions, getSectionThickness(data.layers).fractions, contactMode, sectionGround, sectionBedrock);
-    const sectionSides = sampleSectionSides(model.elevations, sectionVolume);
+    const sectionSides = data.terrainCut ? sampleFootprintSides(model.elevations, sectionVolume, data.terrainCut)
+      : sampleSectionSides(model.elevations, sectionVolume);
     const planExtent = Math.max(dimensions.width, dimensions.depth);
     const blockBottomY = sectionVolume.bottom;
     const bottomPlateY = blockBottomY + bottomPlateThickness * .5;
@@ -2191,7 +2186,8 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       const preview = { material, color: layer.color, maps };
       rockPreviews.push(preview);
       applyRockPreview(preview, rockTexturesEnabledRef.current);
-      const side = new THREE.Mesh(buildLayerSideGeometry(sectionSides, index, dimensions, rockTextureOffset(match, index)), material);
+      const side = new THREE.Mesh(buildLayerSideGeometry(sectionSides, index, dimensions,
+        rockTextureOffset(match, index), Boolean(data.terrainCut)), material);
       side.receiveShadow = true;
       scene.add(side);
     });
@@ -2200,10 +2196,11 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
 
 
     const bottom = new THREE.Mesh(
-      new THREE.BoxGeometry(dimensions.width, bottomPlateThickness, dimensions.depth),
+      data.terrainCut ? buildFootprintBottom(terrain.geometry, data.terrainCut, blockBottomY)
+        : new THREE.BoxGeometry(dimensions.width, bottomPlateThickness, dimensions.depth),
       new THREE.MeshStandardMaterial({ color: "#4b3b32", roughness: 1 }),
     );
-    bottom.position.y = bottomPlateY;
+    if (!data.terrainCut) bottom.position.y = bottomPlateY;
     bottom.receiveShadow = true;
     scene.add(bottom);
 
@@ -2307,7 +2304,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     if (!scene || !showUrban || !visibleUrban) return;
     const sizes = getTerrainDimensions(model, verticalExaggeration, modelReference);
     const extent = demExtentMeters(data.bounds);
-    const objects = buildUrbanMeshes(visibleUrban, urban, model.elevations, sizes, Math.max(extent.width, extent.depth)).map(layer => {
+    const objects = buildUrbanMeshes(visibleUrban, urban, model.elevations, sizes, Math.max(extent.width, extent.depth), footprintMask).map(layer => {
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute("position", new THREE.Float32BufferAttribute(layer.positions, 3));
       geometry.setIndex(layer.indices);
@@ -2331,7 +2328,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       });
       needsDraw.current = true;
     };
-  }, [contactMode, data, originalData, model, modelReference, sectionBedrock, sectionGround, urban, visibleUrban, showUrban, verticalExaggeration]);
+  }, [contactMode, data, originalData, model, modelReference, sectionBedrock, sectionGround, urban, visibleUrban, showUrban, verticalExaggeration, footprintMask]);
 
   // 等高线"真实地图"底图：按地块范围拉取 Mapbox outdoors 静态图（基于 OSM，CORS 安全）
   useEffect(() => {
@@ -2479,6 +2476,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
             <summary>资料与依据</summary>
             <div className={styles.legendSources}>
           {data.demAttribution && <span>{data.demAttribution}</span>}
+          {data.footprintSource && <span>区划边界 · {data.footprintSource}</span>}
           <span>{sectionBedrock ? <>
             <a href={bedrockDepthSourceUrl} target="_blank" rel="noreferrer">浅层 · 250 米基岩埋深预测</a>
             {" · 缺测处及深层为示意"}

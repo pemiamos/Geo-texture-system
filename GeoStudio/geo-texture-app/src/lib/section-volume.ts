@@ -1,3 +1,5 @@
+import { cutPoint, terrainGridHeight, type TerrainCut } from "./terrain-footprint";
+
 const groundSize = 17;
 export const bedrockGridSize = 17;
 export const bedrockDepthSource = "SoilGrids250m / Shangguan et al. (2017), via Stanford NatCap";
@@ -93,6 +95,20 @@ export function sampleSectionSides(elevations: number[][], volume: ReturnType<ty
     Array.from({ length: cols }, (_, col) => point(rows - 1, cols - 1 - col)),
     Array.from({ length: rows }, (_, row) => point(rows - 1 - row, 0)),
   ];
+}
+
+export function sampleFootprintSides(elevations: number[][], volume: ReturnType<typeof createSectionVolume>, cut: TerrainCut) {
+  const rows = elevations.length;
+  const cols = elevations[0].length;
+  const height = (index: number) => elevations[Math.floor(index / cols)][index % cols];
+  return cut.rims.map(rim => {
+    const points = rim.map(index => {
+      const point = cutPoint(cut, rows, cols, index);
+      const [u, v] = point;
+      return { u, v, heights: volume.sample(u, v, terrainGridHeight(rows, cols, point, height)) };
+    });
+    return [...points, points[0]];
+  });
 }
 
 export function sectionContactMode(section: { sourced: number; hasColumn: boolean; fractions: readonly number[] }, evidence?: unknown) {
