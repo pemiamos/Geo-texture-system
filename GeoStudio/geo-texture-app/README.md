@@ -14,7 +14,9 @@ pnpm dev
 bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`npm run dev` listens on [http://127.0.0.1:3012](http://127.0.0.1:3012). The same address is used on macOS, Linux, and Windows. From the GeoStudio directory you can also launch `启动 GeoStudio.command` or `启动 GeoStudio.cmd`.
+
+Run `npm test` for the DEM brush, boundary cut, and shapefile import checks.
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 

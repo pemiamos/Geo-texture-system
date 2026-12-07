@@ -3,11 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --hostname 127.0.0.1 --port 3012",
     "build": "next build",
     "build:pages": "node scripts/build-pages.mjs",
-    "start": "next start",
-    "lint": "eslint"
+    "start": "next start --hostname 127.0.0.1 --port 3012",
+    "lint": "eslint",
+    "test": "tsx --test src/lib/dem-processing.test.ts src/lib/terrain-footprint.test.ts src/lib/admin-shapefile.test.ts"
   },
   "dependencies": {
     "@mapbox/mapbox-gl-draw": "^1.5.1",
@@ -37,6 +38,7 @@
     "@types/shpjs": "^3.4.7",
     "eslint": "^9",
     "eslint-config-next": "16.2.4",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }
