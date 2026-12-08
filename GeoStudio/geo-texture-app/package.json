@@ -1,0 +1,49 @@
+{
+  "name": "geo-texture-app",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "predev": "node scripts/fetch-rock-maps.mjs --optional",
+    "prebuild": "node scripts/fetch-rock-maps.mjs --optional",
+    "prestart": "node scripts/fetch-rock-maps.mjs --optional",
+    "dev": "next dev --hostname 127.0.0.1 --port 3012",
+    "build": "next build",
+    "build:pages": "node scripts/build-pages.mjs",
+    "fetch:rock-maps": "node scripts/fetch-rock-maps.mjs",
+    "start": "next start --hostname 127.0.0.1 --port 3012",
+    "lint": "eslint",
+    "test": "tsx --test src/lib/dem-processing.test.ts src/lib/terrain-footprint.test.ts src/lib/admin-shapefile.test.ts"
+  },
+  "dependencies": {
+    "@mapbox/mapbox-gl-draw": "^1.5.1",
+    "@mapbox/vector-tile": "^2.0.4",
+    "@types/d3": "^7.4.3",
+    "@types/mapbox__mapbox-gl-draw": "^1.4.9",
+    "@types/mapbox-gl": "^3.4.1",
+    "@types/three": "^0.184.0",
+    "d3": "^7.9.0",
+    "fflate": "^0.8.2",
+    "geotiff": "^3.0.5",
+    "lucide-react": "^1.14.0",
+    "mapbox-gl": "^3.23.0",
+    "next": "16.2.4",
+    "pbf": "^4.0.1",
+    "proj4": "^2.23.0",
+    "proxy-from-env": "2.1.0",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "shpjs": "^6.2.0",
+    "three": "^0.184.0",
+    "undici": "6.29.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/shpjs": "^3.4.7",
+    "eslint": "^9",
+    "eslint-config-next": "16.2.4",
+    "tsx": "^4.23.15",
+    "typescript": "^5"
+  }
+}
