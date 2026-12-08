@@ -89,3 +89,7 @@ python tools/build_pattern_defs.py
 4. 点击 Push origin 同步到 GitHub。
 5. 如果多人协作，开始修改前先点 Fetch origin / Pull origin，避免和远端改动冲突。
 6. 做较大功能时建议新建 branch，完成后用 Pull Request 合并回 `main`。
+
+## 阶段备忘
+
+当前评审和后续开发顺序见 [docs/阶段备忘.md](docs/阶段备忘.md)。
