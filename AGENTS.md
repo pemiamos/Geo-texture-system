@@ -12,3 +12,9 @@
 
 - Next.js + Tailwind CSS
 - 组件格式：.tsx + .module.css 配对
+
+## 平行副本
+
+`GeoStudio/` 是单独维护的工作副本，不替换根目录的 `geo-texture-app/`。两套应用各自修改。上面的仓库规则对整个仓库仍然有效，包括 GeoStudio 里的贴图和提交方式。
+
+接手 GeoStudio 时读 [GeoStudio/AGENTS.md](GeoStudio/AGENTS.md)。在 `GeoStudio/geo-texture-app/` 执行 `npm run dev`。macOS、Linux 和 Windows 的本机入口都是 `http://127.0.0.1:3012/`。

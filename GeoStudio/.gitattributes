@@ -1,0 +1,15 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+/.agents/** -text !eol
+/出图风格/** -text !eol
+/geo-texture-app/public/admin-library/index.json -text !eol
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.tif binary
+*.tiff binary
+*.zip binary
+*.gz binary

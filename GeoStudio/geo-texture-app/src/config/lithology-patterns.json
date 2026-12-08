@@ -1,0 +1,377 @@
+[
+  {
+    "id": "pattern-1",
+    "name": "土壤、粉砂或冲积物",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-2",
+    "name": "砂",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-3",
+    "name": "砾石与成层冰水堆积物",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-4",
+    "name": "冰碛物与终碛（a, b 两种花纹）",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-5",
+    "name": "冰碛物与终碛（续，a, b 两种花纹）",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-6",
+    "name": "黄土",
+    "category": "一、表层堆积物"
+  },
+  {
+    "id": "pattern-7",
+    "name": "砾岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-8",
+    "name": "块状砂岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-9",
+    "name": "层状砂岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-10",
+    "name": "交错层理砂岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-11",
+    "name": "石英岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-12",
+    "name": "薄层砂岩或页岩质砂岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-13",
+    "name": "钙质砂岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-14",
+    "name": "砂质灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-15",
+    "name": "厚层（块状）灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-16",
+    "name": "薄层灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-17",
+    "name": "含燧石或火石结核的灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-18",
+    "name": "层状燧石",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-19",
+    "name": "白云岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-20",
+    "name": "大理岩（a, b 两种花纹）",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-21",
+    "name": "结晶质灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-22",
+    "name": "白垩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-23",
+    "name": "泥质灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-24",
+    "name": "钙质页岩或页岩质灰岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-25",
+    "name": "页岩（a, b 两种花纹）",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-26",
+    "name": "砂质页岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-27",
+    "name": "板岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-28",
+    "name": "黏土（a, b 两种花纹）",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-29",
+    "name": "砂质黏土",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-30",
+    "name": "耐火黏土或燧石黏土",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-31",
+    "name": "煤",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-32",
+    "name": "骨煤或不纯煤",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-33",
+    "name": "矸石（煤系夹矸）",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-34",
+    "name": "烛煤",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-35",
+    "name": "烛煤页岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-36",
+    "name": "炭质页岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-37",
+    "name": "石膏",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-38",
+    "name": "岩盐",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-39",
+    "name": "磷块岩（a, b 两种花纹）",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-40",
+    "name": "角砾岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-41",
+    "name": "泥炭",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-42",
+    "name": "油页岩",
+    "category": "二、沉积岩"
+  },
+  {
+    "id": "pattern-43",
+    "name": "变质作用通用花纹",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-44",
+    "name": "片状或片麻状花岗岩",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-45",
+    "name": "片麻岩",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-46",
+    "name": "揉皱片麻岩",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-47",
+    "name": "片麻岩与片岩互层",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-48",
+    "name": "片岩",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-49",
+    "name": "揉皱片岩",
+    "category": "三、变质岩"
+  },
+  {
+    "id": "pattern-50",
+    "name": "火山角砾岩与凝灰岩",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-51",
+    "name": "火山角砾岩或集块岩",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-52",
+    "name": "玄武岩流（柱状节理）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-53",
+    "name": "层状熔岩（安山质）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-54",
+    "name": "层状熔岩与凝灰岩",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-55",
+    "name": "花岗岩",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-56",
+    "name": "皂石、滑石与蛇纹岩",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-57",
+    "name": "块状火成岩（花纹一）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-58",
+    "name": "块状火成岩（花纹二）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-59",
+    "name": "块状火成岩（花纹三）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-60",
+    "name": "块状火成岩（花纹四）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-61",
+    "name": "块状火成岩（a, b 两种花纹）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-62",
+    "name": "斑状岩（花纹一）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-63",
+    "name": "斑状岩（花纹二）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-64",
+    "name": "斑状岩（花纹三）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-65",
+    "name": "块状火成岩（花纹五）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-66",
+    "name": "块状火成岩（花纹六）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-67",
+    "name": "块状火成岩（花纹七）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-68",
+    "name": "块状火成岩（花纹八）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-69",
+    "name": "角砾化岩石",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-70",
+    "name": "石英（脉）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-71",
+    "name": "矿石（薄处以纯黑表示）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-72",
+    "name": "矿石",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-73",
+    "name": "贫矿石",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-74",
+    "name": "基岩（未注明岩性）",
+    "category": "四、火成岩与脉岩"
+  },
+  {
+    "id": "pattern-75",
+    "name": "(空白图例,备用)",
+    "category": "四、火成岩与脉岩"
+  }
+]
